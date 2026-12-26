@@ -1,0 +1,41 @@
+# Local development state (isolated PostgreSQL cluster, logs, caches)
+.local/
+
+# Internal project documentation (kept locally, not published)
+docs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Environment files with secrets (examples are tracked)
+.env
+.env.*
+!.env.example
+
+# Dependencies, build output, test coverage and caches
+node_modules/
+dist/
+coverage/
+.nyc_output/
+.vite/
+.cache/
+.eslintcache
+*.tsbuildinfo
+
+# Temporary files and local overrides
+*.local
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*~

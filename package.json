@@ -1,0 +1,25 @@
+{
+  "name": "edu-system",
+  "version": "1.0.0",
+  "private": true,
+  "description": "EPlatform — система управління навчанням (LMS)",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "install:all": "npm --prefix apps/api ci && npm --prefix apps/web ci",
+    "setup": "node scripts/setup-env.js && node scripts/local-db.js setup",
+    "db:setup": "node scripts/local-db.js setup",
+    "db:init": "node scripts/local-db.js init",
+    "db:start": "node scripts/local-db.js start",
+    "db:stop": "node scripts/local-db.js stop",
+    "db:status": "node scripts/local-db.js status",
+    "db:reset": "node scripts/local-db.js reset --yes",
+    "smoke": "node scripts/baseline-smoke.js",
+    "dev:api": "npm --prefix apps/api run dev",
+    "dev:web": "npm --prefix apps/web run dev",
+    "start:api": "npm --prefix apps/api start",
+    "lint": "npm --prefix apps/web run lint",
+    "build": "npm --prefix apps/web run build"
+  }
+}

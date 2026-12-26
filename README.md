@@ -1,20 +1,34 @@
 # EPlatform — система управління навчанням
 
-Вебзастосунок для навчання, курсів і оцінювання. Студенти проходять курси, здають завдання й тести; викладачі створюють навчальні матеріали та оцінюють роботи; адміністратори керують користувачами.
+[![CI](https://github.com/los-stack/edu-system/actions/workflows/ci.yml/badge.svg)](https://github.com/los-stack/edu-system/actions/workflows/ci.yml)
+
+Вебзастосунок для організації навчального процесу: студенти проходять курси, здають завдання й тести та отримують сертифікати; викладачі створюють навчальні матеріали, перевіряють роботи й бачать аналітику; адміністратори керують користувачами та курсами.
 
 ## Технології
 
-- **Frontend:** React 19, Vite, Tailwind CSS, React Router, Axios.
-- **Backend:** Node.js, Express 5, PostgreSQL (`pg`), JWT, Multer.
-- **Файли:** локально на диску під час розробки; Cloudinary можна підключити для розгортання.
+- **Frontend (`apps/web`):** React 19, Vite 8, React Router 7, Axios, Tailwind CSS 4.
+- **Backend (`apps/api`):** Node.js, Express 5, PostgreSQL (`pg`), JWT (HttpOnly cookie), bcrypt, Multer, pdfkit.
+- **Файли:** локально в `apps/api/uploads` під час розробки; Cloudinary для production-завантажень.
 
-## Локальний запуск у Windows і VS Code
+## Структура репозиторію
 
-Потрібні Node.js 20.19+ (або 22.12+) і PostgreSQL. Старі облікові дані не потрібні: ця інструкція створює порожню локальну базу. Під час реєстрації можна вибрати роль викладача та створити тестовий курс.
+```
+edu-system/
+├── apps/
+│   ├── api/                   # Express REST API, схема БД, завантаження файлів
+│   └── web/                   # React SPA (Vite)
+├── scripts/
+│   ├── local-db.js            # керування локальним кластером PostgreSQL
+│   ├── setup-env.js           # генерація локальних .env
+│   └── baseline-smoke.js      # smoke-перевірка API
+├── .github/workflows/ci.yml   # lint, build, перевірка синтаксису API
+├── package.json               # єдині команди запуску з кореня
+└── README.md
+```
 
-### 1. Відкрити проєкт
+## Швидкий старт (Windows, VS Code)
 
-Клонуйте репозиторій, якщо його ще немає на комп’ютері, а потім відкрийте кореневу папку проєкту у VS Code:
+Потрібні Node.js 20.19+ (або 22.12+) і встановлений PostgreSQL 17 (потрібні CLI-утиліти `initdb`, `pg_ctl`, `psql`). Системна служба PostgreSQL і наявні на ній бази не використовуються.
 
 ```powershell
 git clone https://github.com/los-stack/edu-system.git
@@ -22,89 +36,86 @@ cd edu-system
 code .
 ```
 
-Якщо репозиторій уже є, відкрийте його через **File → Open Folder**. Важливо відкрити корінь `edu-system`, а не окремо папку `frontend` чи `backend`.
-
-### 2. Встановити PostgreSQL і створити базу
-
-Встановіть PostgreSQL 17 для Windows, наприклад командою:
+У терміналі VS Code, відкритому в корені репозиторію:
 
 ```powershell
-winget install --id PostgreSQL.PostgreSQL.17 --exact
+npm run install:all
+npm run setup
 ```
 
-Якщо команда недоступна, завантажте інсталятор із [офіційної сторінки PostgreSQL для Windows](https://www.postgresql.org/download/windows/). Під час встановлення задайте пароль користувача `postgres` і запам’ятайте його. Потім у pgAdmin створіть порожню базу `edu_system` (**Databases → Create → Database**).
+Що робить `npm run setup`:
 
-У pgAdmin відкрийте **Query Tool** для бази `edu_system`, відкрийте файл `backend/database/schema.sql` і виконайте його. SQL-файл створить таблиці, які потрібні застосунку.
+- створює ізольований локальний кластер PostgreSQL у `.local/pgdata` на `localhost:5433` (не змінює системну службу на порту 5432);
+- створює базу `edu_system_dev` і застосовує `apps/api/database/schema.sql` (12 таблиць, індекси, обмеження);
+- генерує випадкові облікові дані БД і `JWT_SECRET`, створює `apps/api/.env` та `apps/web/.env` (файли ігноруються Git);
+- перевіряє наявність таблиць, індексів і обмежень.
 
-### 3. Створити локальні файли налаштувань
-
-У терміналі VS Code, відкритому в корені репозиторію, виконайте:
+Потім відкрийте два термінали в корені проєкту:
 
 ```powershell
-Copy-Item backend\.env.example backend\.env
-Copy-Item frontend\.env.example frontend\.env
+npm run dev:api
 ```
-
-Відредагуйте `backend/.env`: замініть `CHANGE_ME` у `DATABASE_URL` на пароль, який задали під час встановлення PostgreSQL. Якщо пароль містить символи на кшталт `@` або `#`, закодуйте їх для URL. `JWT_SECRET` у прикладі підходить лише для локальної розробки. Файли `.env` ігноруються Git — не додавайте в них справжні ключі до комітів.
-
-### 4. Запустити сервери
-
-Відкрийте два термінали у VS Code.
-
-У першому:
 
 ```powershell
-cd backend
-npm install
-npm run dev
+npm run dev:web
 ```
 
-У другому:
+Відкрийте адресу, яку покаже Vite (зазвичай <http://localhost:5173>), зареєструйтеся та увійдіть.
 
-```powershell
-cd frontend
-npm install
-npm run dev
-```
+Якщо PostgreSQL встановлено в іншу теку, задайте шлях до `bin` перед запуском: `$env:PG_BIN = 'C:\Program Files\PostgreSQL\17\bin'`. Для іншого порту/назви БД локального кластера можна задати `LOCAL_DB_PORT` і `LOCAL_DB_NAME`.
 
-Відкрийте адресу, яку покаже Vite (зазвичай `http://localhost:5173`). Створіть обліковий запис на сторінці реєстрації та увійдіть. Зупинити кожен сервер можна комбінацією `Ctrl+C` у відповідному терміналі.
+### Власний сервер PostgreSQL (необов'язково)
 
-Файли, завантажені під час локальної розробки, зберігаються в `backend/uploads`. Cloudinary для цього не потрібен. Для production-завантажень налаштуйте Cloudinary окремо; локальні налаштування не переносіть у production.
+Замість локального кластера можна використати звичайний PostgreSQL: створіть порожню базу `edu_system`, виконайте `apps/api/database/schema.sql`, скопіюйте `apps/api/.env.example` → `apps/api/.env` і `apps/web/.env.example` → `apps/web/.env` та заповніть `DATABASE_URL` (закодуйте спецсимволи пароля для URL). Після цього запускайте `npm run dev:api` і `npm run dev:web`.
 
-## Git і коміти
+## Команди з кореня
 
-Перегляньте зміни у вкладці **Source Control** у VS Code або командами:
+| Команда | Призначення |
+|---|---|
+| `npm run install:all` | Встановити залежності `apps/api` і `apps/web` через `npm ci` |
+| `npm run setup` | Згенерувати `.env`, ініціалізувати локальну БД і застосувати схему |
+| `npm run dev:api` | Запустити API з автоперезапуском (nodemon) |
+| `npm run dev:web` | Запустити Vite dev-сервер |
+| `npm run db:start` / `npm run db:stop` | Запустити / зупинити локальний PostgreSQL (`.local/pgdata`) |
+| `npm run db:status` | Показати стан кластера та перевірити схему |
+| `npm run db:setup` | Ініціалізувати кластер (якщо треба) і застосувати `schema.sql` |
+| `npm run db:reset` | **Перестворити** локальну базу `edu_system_dev` (лише для розробки) |
+| `npm run smoke` | Smoke-перевірка API для трьох ролей (потрібен запущений API; тестові дані прибираються) |
+| `npm run lint` | ESLint для `apps/web` |
+| `npm run build` | Production-збірка `apps/web` |
 
-```powershell
-git status
-git diff
-```
+## Змінні середовища
 
-Коли зміни готові, створіть коміт і надішліть свою гілку на GitHub:
+`apps/api/.env`:
 
-```powershell
-git add .
-git commit -m "Describe your change"
-git push -u origin HEAD
-```
+| Змінна | Локальне значення | Примітка |
+|---|---|---|
+| `PORT` | `5000` | Порт API |
+| `DATABASE_URL` | `postgres://postgres:…@localhost:5433/edu_system_dev` | Рядок підключення PostgreSQL |
+| `DATABASE_SSL` | `false` | Для локальної БД; у production не вимикати |
+| `JWT_SECRET` | випадковий рядок | Генерується `npm run setup`, не комітити |
+| `NODE_ENV` | `development` | `production` на сервері |
+| `LOCAL_UPLOADS` | `true` | Локальні файли в `apps/api/uploads` |
+| `CLOUDINARY_*` | відсутні | Потрібні для production-завантажень (див. `.env.example`) |
 
-Коміт зберігає знімок змін у Git; `push` надсилає його на GitHub. Перед комітом перевіряйте, що `.env`, паролі й інші секрети не потрапили до списку файлів.
+`apps/web/.env`: `VITE_API_URL=http://localhost:5000`.
+
+Файли `.env` і `.local/` ігноруються Git — не додавайте секрети до комітів.
 
 ## Перевірки
 
-Для фронтенду:
-
 ```powershell
-cd frontend
 npm run lint
 npm run build
+node --check apps/api/server.js
+npm run smoke   # потрібні запущені API і локальна БД
 ```
 
-У бекенді поки немає автоматизованого набору тестів. `npm test` ще не реалізований.
+Автоматизований набір тестів backend ще не реалізований. `npm run smoke` — димова перевірка основних сценаріїв API для трьох ролей; вона потребує запущених API й локальної БД і прибирає тестові дані після завершення.
 
 ## Розгортання
 
-Frontend можна розгорнути на Vercel, backend — на Render. У середовищі розгортання задайте production `DATABASE_URL`, `JWT_SECRET`, `NODE_ENV=production` і облікові дані Cloudinary. Для production збережіть HTTPS, `HttpOnly` cookies та дозволений CORS-origin. Не використовуйте локальну БД або секрет із `.env.example` у production.
+Frontend розгортається на Vercel (root directory `apps/web`), backend — на Render (root directory `apps/api`). У середовищі розгортання задайте production `DATABASE_URL`, `JWT_SECRET`, `NODE_ENV=production` і облікові дані Cloudinary. Використовуйте HTTPS, `HttpOnly` cookies і дозволений CORS-origin. Не переносьте локальні `.env` чи `.env.example` у production.
 
 ## Ліцензія
 

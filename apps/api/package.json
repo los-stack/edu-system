@@ -1,8 +1,8 @@
 {
-  "name": "backend",
+  "name": "@edu-system/api",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "EPlatform API (Express + PostgreSQL)",
+  "main": "server.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "dev": "nodemon server.js",
@@ -24,7 +24,6 @@
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.1.1",
     "multer-storage-cloudinary": "^4.0.0",
-    "nodemailer": "^8.0.6",
     "pdfkit": "^0.18.0",
     "pg": "^8.20.0"
   },
