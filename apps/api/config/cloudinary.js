@@ -1,4 +1,4 @@
-require('dotenv').config(); 
+require('dotenv').config();
 
 const cloudinary = require('cloudinary').v2;
 const { CloudinaryStorage } = require('multer-storage-cloudinary');
@@ -19,7 +19,13 @@ const usingLocalUploads = !hasCloudinaryCredentials
     && useLocalUploads
     && process.env.NODE_ENV !== 'production';
 
+const uploadsDirectory = path.join(__dirname, '..', 'uploads');
+const AVATAR_MAX_SIZE_BYTES = 2 * 1024 * 1024;
+const AVATAR_ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const AVATAR_ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'];
+
 let storage;
+let avatarStorage;
 
 if (hasCloudinaryCredentials) {
     cloudinary.config({
@@ -42,14 +48,30 @@ if (hasCloudinaryCredentials) {
             };
         }
     });
+
+    avatarStorage = new CloudinaryStorage({
+        cloudinary,
+        params: async (req) => ({
+            folder: 'eplatform_avatars',
+            resource_type: 'image',
+            public_id: `avatar_${req.user ? req.user.id : 'user'}_${Date.now()}_${randomUUID()}`
+        })
+    });
 } else if (usingLocalUploads) {
-    const uploadsDirectory = path.join(__dirname, '..', 'uploads');
     fs.mkdirSync(uploadsDirectory, { recursive: true });
 
     storage = multer.diskStorage({
         destination: uploadsDirectory,
         filename: (req, file, callback) => {
             callback(null, `${Date.now()}-${randomUUID()}${path.extname(file.originalname).toLowerCase()}`);
+        }
+    });
+
+    avatarStorage = multer.diskStorage({
+        destination: uploadsDirectory,
+        filename: (req, file, callback) => {
+            const extension = path.extname(file.originalname).toLowerCase();
+            callback(null, `avatar-${req.user ? req.user.id : 'user'}-${Date.now()}-${randomUUID()}${extension}`);
         }
     });
 } else {
@@ -64,15 +86,103 @@ const upload = multer({
     limits: { fileSize: 10 * 1024 * 1024 }
 });
 
-const uploadCloud = {
-    single: (fieldName) => (req, res, next) => {
-        upload.single(fieldName)(req, res, (error) => {
+function avatarFileFilter(req, file, callback) {
+    const extension = path.extname(file.originalname || '').toLowerCase();
+    const mimeType = typeof file.mimetype === 'string' ? file.mimetype.toLowerCase() : '';
+
+    if (!AVATAR_ALLOWED_MIME_TYPES.includes(mimeType) || !AVATAR_ALLOWED_EXTENSIONS.includes(extension)) {
+        const error = new Error('Неприпустимий тип файлу. Дозволено лише JPG, PNG або WebP.');
+        error.code = 'INVALID_AVATAR_TYPE';
+        return callback(error);
+    }
+
+    return callback(null, true);
+}
+
+const avatarUpload = multer({
+    storage: avatarStorage,
+    limits: { fileSize: AVATAR_MAX_SIZE_BYTES, files: 1 },
+    fileFilter: avatarFileFilter
+});
+
+function wrapSingle(multerInstance, fieldName) {
+    return (req, res, next) => {
+        multerInstance.single(fieldName)(req, res, (error) => {
             if (!error && usingLocalUploads && req.file) {
                 req.file.path = `/uploads/${req.file.filename}`;
             }
             next(error);
         });
-    }
+    };
+}
+
+const uploadCloud = {
+    single: (fieldName) => wrapSingle(upload, fieldName)
 };
 
-module.exports = { cloudinary, uploadCloud };
+const uploadAvatar = {
+    single: (fieldName = 'avatar') => wrapSingle(avatarUpload, fieldName)
+};
+
+function extractCloudinaryPublicId(fileUrl) {
+    try {
+        const parsed = new URL(fileUrl);
+        const marker = '/upload/';
+        const markerIndex = parsed.pathname.indexOf(marker);
+        if (markerIndex === -1) return null;
+
+        const segments = parsed.pathname
+            .slice(markerIndex + marker.length)
+            .split('/')
+            .filter(Boolean);
+
+        if (segments.length > 0 && /^v\d+$/.test(segments[0])) {
+            segments.shift();
+        }
+        if (segments.length === 0) return null;
+
+        const lastIndex = segments.length - 1;
+        segments[lastIndex] = segments[lastIndex].replace(/\.[A-Za-z0-9]+$/, '');
+        if (!segments[lastIndex]) return null;
+
+        return segments.join('/');
+    } catch {
+        return null;
+    }
+}
+
+async function deleteStoredFile(fileUrl) {
+    if (typeof fileUrl !== 'string' || !fileUrl) return false;
+
+    try {
+        if (fileUrl.startsWith('/uploads/')) {
+            const filename = path.basename(fileUrl);
+            const filePath = path.join(uploadsDirectory, filename);
+            if (fs.existsSync(filePath)) {
+                await fs.promises.unlink(filePath);
+                return true;
+            }
+            return false;
+        }
+
+        if (/^https?:\/\//i.test(fileUrl) && hasCloudinaryCredentials) {
+            const publicId = extractCloudinaryPublicId(fileUrl);
+            if (!publicId) return false;
+            const result = await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
+            return result && result.result === 'ok';
+        }
+
+        return false;
+    } catch (error) {
+        console.error('Не вдалося видалити файл:', error.message);
+        return false;
+    }
+}
+
+module.exports = {
+    cloudinary,
+    uploadCloud,
+    uploadAvatar,
+    deleteStoredFile,
+    AVATAR_MAX_SIZE_BYTES
+};

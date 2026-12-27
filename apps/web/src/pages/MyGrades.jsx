@@ -91,6 +91,9 @@ function MyGrades() {
                     </Link>
                     <h1 className="mb-3">Мої результати</h1>
                     <p className="text-lg text-zinc-500 dark:text-zinc-400 font-medium">Детальна аналітика вашої успішності на платформі.</p>
+                    <Link to="/certificates" className="ui-button-secondary mt-5">
+                        Мої сертифікати
+                    </Link>
                 </div>
 
                 {totalGrades > 0 && (

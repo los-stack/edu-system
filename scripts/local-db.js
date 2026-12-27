@@ -28,21 +28,24 @@ const DB_NAME = process.env.LOCAL_DB_NAME || 'edu_system_dev';
 
 const EXPECTED_TABLES = [
   'users', 'courses', 'enrollments', 'assignments', 'submissions', 'grades',
-  'comments', 'notifications', 'quizzes', 'questions', 'answers', 'quiz_results'
+  'comments', 'notifications', 'quizzes', 'questions', 'answers', 'quiz_results',
+  'user_tokens', 'grade_history', 'certificates'
 ];
 
 const EXPECTED_INDEXES = [
   'courses_teacher_id_idx', 'enrollments_course_id_idx', 'assignments_course_id_idx',
   'submissions_student_id_idx', 'grades_student_id_idx', 'comments_assignment_id_idx',
   'notifications_user_created_at_idx', 'quizzes_course_id_idx', 'questions_quiz_id_idx',
-  'answers_question_id_idx', 'quiz_results_student_id_idx'
+  'answers_question_id_idx', 'quiz_results_student_id_idx', 'user_tokens_user_id_idx',
+  'grade_history_grade_id_idx', 'certificates_course_id_idx',
+  'certificates_student_id_idx', 'certificates_active_course_student_idx'
 ];
 
 const EXPECTED_CONSTRAINTS = {
-  p: 12,
-  u: 5,
-  f: 16,
-  c: 3
+  p: 15,
+  u: 7,
+  f: 25,
+  c: 6
 };
 
 if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(DB_NAME)) {

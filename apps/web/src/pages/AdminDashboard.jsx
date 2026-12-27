@@ -10,6 +10,8 @@ function AdminDashboard() {
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState('');
     const [activeTab, setActiveTab] = useState('users');
+    const [currentUserId, setCurrentUserId] = useState(null);
+    const [updatingRoleId, setUpdatingRoleId] = useState(null);
 
     useEffect(() => {
         const fetchAdminData = async () => {
@@ -20,6 +22,7 @@ function AdminDashboard() {
                     navigate('/dashboard');
                     return;
                 }
+                setCurrentUserId(profileRes.data.id);
 
                 const [usersRes, coursesRes] = await Promise.all([
                     axios.get('/api/admin/users').catch(() => ({ data: [] })), 
@@ -38,6 +41,24 @@ function AdminDashboard() {
 
         fetchAdminData();
     }, [navigate]);
+
+    const handleRoleChange = async (userId, newRole) => {
+        setUpdatingRoleId(userId);
+        try {
+            const res = await axios.put(`/api/admin/users/${userId}/role`, { role: newRole });
+            const updatedUser = res.data?.user;
+            setUsers((prevUsers) => prevUsers.map((u) => (
+                u.id === userId
+                    ? { ...u, ...(updatedUser || {}), role: updatedUser?.role || newRole }
+                    : u
+            )));
+            toast.success('Роль успішно оновлено');
+        } catch (err) {
+            toast.error(err.response?.data?.error || 'Помилка оновлення ролі');
+        } finally {
+            setUpdatingRoleId(null);
+        }
+    };
 
     const stats = useMemo(() => {
         const students = users.filter(u => u.role === 'student').length;
@@ -155,9 +176,25 @@ function AdminDashboard() {
                                             <p className="text-xs text-zinc-500 font-medium">{u.email}</p>
                                         </div>
                                     </div>
-                                    <div className="flex items-center gap-4 w-full sm:w-auto justify-between sm:justify-end">
+                                    <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto justify-between sm:justify-end">
                                         {getRoleBadge(u.role)}
-                                        {u.role !== 'admin' && (
+                                        <label className="sr-only" htmlFor={`role-select-${u.id}`}>Роль користувача {u.name}</label>
+                                        <select
+                                            id={`role-select-${u.id}`}
+                                            value={u.role}
+                                            onChange={(e) => handleRoleChange(u.id, e.target.value)}
+                                            disabled={u.id === currentUserId || updatingRoleId === u.id}
+                                            title={u.id === currentUserId ? 'Не можна змінити власну роль' : 'Змінити роль'}
+                                            className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
+                                        >
+                                            <option value="student">Студент</option>
+                                            <option value="teacher">Викладач</option>
+                                            <option value="admin">Адміністратор</option>
+                                        </select>
+                                        {u.id === currentUserId && (
+                                            <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Це ви</span>
+                                        )}
+                                        {u.role !== 'admin' && u.id !== currentUserId && (
                                             <button 
                                                 onClick={() => handleDeleteUser(u.id, u.name)}
                                                 className="p-2 text-zinc-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-all"

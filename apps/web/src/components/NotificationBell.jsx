@@ -94,8 +94,14 @@ function NotificationBell() {
                                             className="block px-4 py-3"
                                         >
                                             <div className="flex gap-3 items-start">
-                                                <div className={`w-8 h-8 rounded-full shrink-0 flex items-center justify-center mt-0.5 ${notification.type === 'grade' ? 'bg-green-100 text-green-600 dark:bg-green-900/30 dark:text-green-400' : 'bg-blue-100 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400'}`}>
-                                                    {notification.type === 'grade' ? (
+                                                <div className={`w-8 h-8 rounded-full shrink-0 flex items-center justify-center mt-0.5 ${
+                                                    notification.type === 'grade' || notification.type === 'certificate'
+                                                        ? 'bg-green-100 text-green-600 dark:bg-green-900/30 dark:text-green-400'
+                                                        : notification.type === 'enrollment'
+                                                            ? 'bg-amber-100 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400'
+                                                            : 'bg-blue-100 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400'
+                                                }`}>
+                                                    {notification.type === 'grade' || notification.type === 'certificate' ? (
                                                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"></path></svg>
                                                     ) : (
                                                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>

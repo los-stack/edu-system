@@ -1,7 +1,22 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import { getApiAssetUrl } from '../apiConfig';
+
+const AVATAR_ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const AVATAR_MAX_SIZE_BYTES = 2 * 1024 * 1024;
+
+function persistStoredUser(userData) {
+    let storedUser = {};
+    try {
+        storedUser = JSON.parse(localStorage.getItem('user')) || {};
+    } catch {
+        storedUser = {};
+    }
+    localStorage.setItem('user', JSON.stringify({ ...storedUser, ...userData }));
+    window.dispatchEvent(new Event('user-updated'));
+}
 
 function Profile() {
     const navigate = useNavigate();
@@ -17,6 +32,13 @@ function Profile() {
     const [confirmPassword, setConfirmPassword] = useState('');
     const [isSavingPassword, setIsSavingPassword] = useState(false);
 
+    const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
+    const [isDeletingAvatar, setIsDeletingAvatar] = useState(false);
+    const avatarInputRef = useRef(null);
+    const [verificationNotice, setVerificationNotice] = useState(null);
+    const [isResendingVerification, setIsResendingVerification] = useState(false);
+    const [resendDevUrl, setResendDevUrl] = useState('');
+
     useEffect(() => {
         const fetchProfile = async () => {
             try {
@@ -24,15 +46,7 @@ function Profile() {
                 setUser(res.data);
                 setName(res.data.name);
                 setEmail(res.data.email);
-
-                let storedUser = {};
-                try {
-                    storedUser = JSON.parse(localStorage.getItem('user')) || {};
-                } catch {
-                    storedUser = {};
-                }
-                localStorage.setItem('user', JSON.stringify({ ...storedUser, ...res.data }));
-                window.dispatchEvent(new Event('user-updated'));
+                persistStoredUser(res.data);
             } catch (error) {
                 toast.error('Не вдалося завантажити профіль');
                 if (error.response?.status === 401) {
@@ -52,24 +66,90 @@ function Profile() {
         try {
             const res = await axios.put('/api/users/profile', { name, email });
             const updatedUser = res.data.user || res.data;
-            setUser(updatedUser);
+            setUser({ ...user, ...updatedUser });
             setName(updatedUser.name);
             setEmail(updatedUser.email);
+            persistStoredUser(updatedUser);
 
-            let storedUser = {};
-            try {
-                storedUser = JSON.parse(localStorage.getItem('user')) || {};
-            } catch {
-                storedUser = {};
+            const verification = res.data.email_verification;
+            if (verification) {
+                setVerificationNotice({
+                    sent: Boolean(verification.sent),
+                    devUrl: verification.dev_url || ''
+                });
+                setResendDevUrl('');
             }
-            localStorage.setItem('user', JSON.stringify({ ...storedUser, ...updatedUser }));
-            window.dispatchEvent(new Event('user-updated'));
             
             toast.success('Особисті дані успішно оновлено!');
         } catch (error) {
             toast.error(error.response?.data?.error || 'Помилка при оновленні профілю');
         } finally {
             setIsSavingProfile(false);
+        }
+    };
+
+    const handleResendVerification = async () => {
+        setIsResendingVerification(true);
+        try {
+            const res = await axios.post('/api/auth/resend-verification');
+            const devUrl = res.data?.dev_verify_url || '';
+            setResendDevUrl(devUrl);
+            toast.success(res.data?.message || 'Лист із підтвердженням надіслано.');
+        } catch (error) {
+            toast.error(error.response?.data?.error || 'Не вдалося надіслати лист підтвердження');
+        } finally {
+            setIsResendingVerification(false);
+        }
+    };
+
+    const handleAvatarUpload = async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+
+        if (!AVATAR_ALLOWED_TYPES.includes(file.type)) {
+            toast.error('Дозволено лише зображення JPG, PNG або WebP');
+            e.target.value = '';
+            return;
+        }
+        if (file.size > AVATAR_MAX_SIZE_BYTES) {
+            toast.error('Максимальний розмір зображення: 2 МБ');
+            e.target.value = '';
+            return;
+        }
+
+        const formData = new FormData();
+        formData.append('avatar', file);
+        setIsUploadingAvatar(true);
+        try {
+            const res = await axios.post('/api/users/avatar', formData, {
+                headers: { 'Content-Type': 'multipart/form-data' }
+            });
+            const updatedUser = { ...user, avatar_url: res.data.avatar_url };
+            setUser(updatedUser);
+            persistStoredUser(updatedUser);
+            toast.success(res.data.message || 'Аватарку успішно оновлено!');
+        } catch (error) {
+            toast.error(error.response?.data?.error || 'Помилка при завантаженні аватарки');
+        } finally {
+            setIsUploadingAvatar(false);
+            if (avatarInputRef.current) avatarInputRef.current.value = '';
+        }
+    };
+
+    const handleAvatarDelete = async () => {
+        if (!user?.avatar_url) return;
+        setIsDeletingAvatar(true);
+        try {
+            await axios.delete('/api/users/avatar');
+            const updatedUser = { ...user, avatar_url: null };
+            setUser(updatedUser);
+            persistStoredUser(updatedUser);
+            toast.success('Аватарку успішно видалено!');
+            if (avatarInputRef.current) avatarInputRef.current.value = '';
+        } catch (error) {
+            toast.error(error.response?.data?.error || 'Помилка при видаленні аватарки');
+        } finally {
+            setIsDeletingAvatar(false);
         }
     };
 
@@ -113,11 +193,80 @@ function Profile() {
                 
                 <div className="lg:col-span-4">
                     <div className="page-surface p-8 text-center sticky top-24">
-                        <div className="w-32 h-32 mx-auto rounded-full bg-blue-600 flex items-center justify-center text-white font-black text-4xl shadow-lg shadow-blue-600/20 mb-6 border-4 border-white dark:border-zinc-800">
-                            {user.name.charAt(0).toUpperCase()}
+                        {user.avatar_url ? (
+                            <img
+                                src={getApiAssetUrl(user.avatar_url)}
+                                alt="Аватар профілю"
+                                className="w-32 h-32 mx-auto rounded-full object-cover shadow-lg shadow-blue-600/20 mb-6 border-4 border-white dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800"
+                            />
+                        ) : (
+                            <div className="w-32 h-32 mx-auto rounded-full bg-blue-600 flex items-center justify-center text-white font-black text-4xl shadow-lg shadow-blue-600/20 mb-6 border-4 border-white dark:border-zinc-800">
+                                {user.name.charAt(0).toUpperCase()}
+                            </div>
+                        )}
+
+                        <div className="mb-6 flex flex-col items-center gap-2">
+                            <input
+                                ref={avatarInputRef}
+                                id="avatar-upload"
+                                type="file"
+                                accept="image/jpeg,image/png,image/webp"
+                                className="hidden"
+                                onChange={handleAvatarUpload}
+                                disabled={isUploadingAvatar || isDeletingAvatar}
+                            />
+                            <label
+                                htmlFor="avatar-upload"
+                                className={`cursor-pointer px-4 py-2 text-xs font-bold rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition-colors ${(isUploadingAvatar || isDeletingAvatar) ? 'opacity-50 pointer-events-none' : ''}`}
+                            >
+                                {isUploadingAvatar ? 'Завантаження...' : user.avatar_url ? 'Змінити аватар' : 'Завантажити аватар'}
+                            </label>
+                            {user.avatar_url && (
+                                <button
+                                    type="button"
+                                    onClick={handleAvatarDelete}
+                                    disabled={isUploadingAvatar || isDeletingAvatar}
+                                    className="px-4 py-1.5 text-xs font-bold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-xl transition-colors disabled:opacity-50"
+                                >
+                                    {isDeletingAvatar ? 'Видалення...' : 'Видалити аватар'}
+                                </button>
+                            )}
+                            <p className="text-[11px] text-zinc-400 font-medium">JPG, PNG або WebP · до 2 МБ</p>
                         </div>
+
                         <h2 className="text-2xl font-bold text-zinc-900 dark:text-white mb-1">{user.name}</h2>
-                        <p className="text-zinc-500 dark:text-zinc-400 font-medium mb-6">{user.email}</p>
+                        <p className="text-zinc-500 dark:text-zinc-400 font-medium mb-3">{user.email}</p>
+                        <div className="mb-6 space-y-3">
+                            {user.email_verified ? (
+                                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-green-50 dark:bg-green-500/10 border border-green-200 dark:border-green-500/20 text-xs font-bold text-green-700 dark:text-green-400">
+                                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"></path></svg>
+                                    Email підтверджено
+                                </span>
+                            ) : (
+                                <>
+                                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-xs font-bold text-amber-700 dark:text-amber-400">
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 9v2m0 4h.01"></path></svg>
+                                        Email не підтверджено
+                                    </span>
+                                    <div>
+                                        <button
+                                            type="button"
+                                            onClick={handleResendVerification}
+                                            disabled={isResendingVerification}
+                                            className="text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50"
+                                        >
+                                            {isResendingVerification ? 'Надсилання...' : 'Надіслати лист підтвердження повторно'}
+                                        </button>
+                                    </div>
+                                    {resendDevUrl && (
+                                        <div className="text-xs text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/60 rounded-xl px-3 py-2">
+                                            <p className="font-bold uppercase tracking-widest text-[10px] mb-1">Локальний режим</p>
+                                            <a href={resendDevUrl} className="underline break-all font-semibold">{resendDevUrl}</a>
+                                        </div>
+                                    )}
+                                </>
+                            )}
+                        </div>
                         
                         <div className="inline-flex items-center justify-center px-4 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700">
                             <span className="text-sm font-bold uppercase tracking-widest text-zinc-600 dark:text-zinc-300">
@@ -135,6 +284,23 @@ function Profile() {
                             <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">Оновіть своє ім'я та контактну адресу.</p>
                         </div>
                         <form onSubmit={handleProfileUpdate} className="p-8 space-y-6">
+                            {verificationNotice && (
+                                <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/30 dark:text-blue-300">
+                                    <p>
+                                        {verificationNotice.sent
+                                            ? 'Email змінено. Ми надіслали лист для підтвердження нової адреси.'
+                                            : 'Email змінено. Не вдалося надіслати лист підтвердження — скористайтеся кнопкою повторного надсилання ліворуч.'}
+                                    </p>
+                                    {verificationNotice.devUrl && (
+                                        <div className="mt-2 pt-2 border-t border-blue-200/70 dark:border-blue-900/50">
+                                            <p className="text-[10px] font-black uppercase tracking-widest mb-1">Локальний режим (SMTP не налаштовано)</p>
+                                            <a href={verificationNotice.devUrl} className="text-xs font-bold underline break-all">
+                                                {verificationNotice.devUrl}
+                                            </a>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                                 <div>
                                     <label className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Повне ім'я</label>
@@ -194,7 +360,10 @@ function Profile() {
                                         value={newPassword} 
                                         onChange={(e) => setNewPassword(e.target.value)} 
                                         required 
-                                        placeholder="Мінімум 6 символів"
+                                        minLength="6"
+                                        pattern="(?=.*\d).{6,}"
+                                        title="Мінімум 6 символів і хоча б одна цифра"
+                                        placeholder="Мінімум 6 символів і одна цифра"
                                         className="ui-input"
                                     />
                                 </div>

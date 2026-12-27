@@ -3,27 +3,37 @@ const router = express.Router();
 const db = require('../config/db');
 const authMiddleware = require('../middlewares/authMiddleware'); 
 const bcrypt = require('bcrypt'); 
-const multer = require('multer'); 
-const path = require('path');   
 const { body, validationResult } = require('express-validator');
+const { uploadAvatar, deleteStoredFile } = require('../config/cloudinary');
 const { parseId } = require('../utils/access');
 const { APP_TIME_ZONE, getDateInTimeZone } = require('../utils/dates');
 const { getStudentProgress } = require('../utils/progress');
+const { validatePasswordStrength } = require('../utils/passwordPolicy');
+const { sendEmailVerificationEmail } = require('../utils/emailFlows');
 
-const storage = multer.diskStorage({
-    destination: function (req, file, cb) {
-        cb(null, 'uploads/'); 
-    },
-    filename: function (req, file, cb) {
-        cb(null, 'avatar-' + req.user.id + '-' + Date.now() + path.extname(file.originalname));
-    }
-});
-const upload = multer({ storage: storage });
+const handleAvatarUpload = (req, res, next) => {
+    uploadAvatar.single('avatar')(req, res, (err) => {
+        if (err) {
+            if (err.code === 'LIMIT_FILE_SIZE') {
+                return res.status(400).json({ error: 'Зображення занадто велике. Максимальний розмір: 2 МБ.' });
+            }
+            if (err.code === 'INVALID_AVATAR_TYPE') {
+                return res.status(400).json({ error: err.message });
+            }
+            if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+                return res.status(400).json({ error: 'Некоректне поле файлу. Використовуйте поле "avatar".' });
+            }
+            console.error('Помилка завантаження аватара:', err.message);
+            return res.status(400).json({ error: 'Помилка при завантаженні аватара.' });
+        }
+        next();
+    });
+};
 
 router.get('/profile', authMiddleware, async (req, res) => {
     try {
         const userResult = await db.query(
-            'SELECT id, name, email, role, avatar_url, created_at FROM users WHERE id = $1', 
+            'SELECT id, name, email, role, avatar_url, email_verified, created_at FROM users WHERE id = $1',
             [req.user.id]
         );
         
@@ -75,7 +85,7 @@ router.put('/profile', authMiddleware, validateProfileUpdate, async (req, res) =
     try {
         const userId = req.user.id;
         const currentRes = await db.query(
-            'SELECT id, name, email FROM users WHERE id = $1',
+            'SELECT id, name, email, email_verified FROM users WHERE id = $1',
             [userId]
         );
         if (currentRes.rows.length === 0) {
@@ -85,8 +95,9 @@ router.put('/profile', authMiddleware, validateProfileUpdate, async (req, res) =
         const current = currentRes.rows[0];
         const nextName = req.body.name !== undefined ? req.body.name : current.name;
         const nextEmail = req.body.email !== undefined ? req.body.email : current.email;
+        const emailChanged = nextEmail !== current.email;
 
-        if (nextEmail !== current.email) {
+        if (emailChanged) {
             const duplicateRes = await db.query(
                 'SELECT id FROM users WHERE email = $1 AND id <> $2',
                 [nextEmail, userId]
@@ -96,17 +107,35 @@ router.put('/profile', authMiddleware, validateProfileUpdate, async (req, res) =
             }
         }
 
+        const nextEmailVerified = emailChanged ? false : current.email_verified;
         const updatedRes = await db.query(
             `UPDATE users
-             SET name = $1, email = $2
-             WHERE id = $3
-             RETURNING id, name, email, role, avatar_url, created_at`,
-            [nextName, nextEmail, userId]
+             SET name = $1, email = $2, email_verified = $3
+             WHERE id = $4
+             RETURNING id, name, email, role, avatar_url, email_verified, created_at`,
+            [nextName, nextEmail, nextEmailVerified, userId]
         );
+
+        const updatedUser = updatedRes.rows[0];
+        let emailVerification = null;
+        if (emailChanged) {
+            try {
+                const flow = await sendEmailVerificationEmail(updatedUser);
+                emailVerification = { sent: flow.sent };
+                if (flow.devUrl) {
+                    emailVerification.dev_url = flow.devUrl;
+                    emailVerification.dev_token = flow.devToken;
+                }
+            } catch (verificationError) {
+                console.error('Не вдалося надіслати лист підтвердження нового email:', verificationError.message);
+                emailVerification = { sent: false };
+            }
+        }
 
         res.json({
             message: 'Профіль успішно оновлено!',
-            user: updatedRes.rows[0]
+            user: updatedUser,
+            ...(emailVerification ? { email_verification: emailVerification } : {})
         });
     } catch (error) {
         if (error.code === '23505') {
@@ -237,38 +266,74 @@ router.get('/my-submissions', authMiddleware, async (req, res) => {
     }
 });
 
-router.post('/avatar', authMiddleware, upload.single('avatar'), async (req, res) => {
+router.post('/avatar', authMiddleware, handleAvatarUpload, async (req, res) => {
     if (!req.file) {
         return res.status(400).json({ error: 'Файл не завантажено' });
     }
-    
-    const avatarUrl = `/uploads/${req.file.filename}`;
-    
+
+    const avatarUrl = req.file.path;
+
     try {
+        const currentRes = await db.query('SELECT avatar_url FROM users WHERE id = $1', [req.user.id]);
+        if (currentRes.rows.length === 0) {
+            await deleteStoredFile(avatarUrl);
+            return res.status(404).json({ error: 'Користувача не знайдено' });
+        }
+
+        const previousAvatarUrl = currentRes.rows[0].avatar_url;
         await db.query('UPDATE users SET avatar_url = $1 WHERE id = $2', [avatarUrl, req.user.id]);
+
+        if (previousAvatarUrl && previousAvatarUrl !== avatarUrl) {
+            await deleteStoredFile(previousAvatarUrl);
+        }
+
         res.json({ avatar_url: avatarUrl, message: 'Аватарку успішно оновлено!' });
     } catch (err) {
-        console.error(err);
+        console.error(err.message);
+        await deleteStoredFile(avatarUrl);
         res.status(500).json({ error: 'Помилка бази даних при збереженні аватарки' });
     }
 });
 
+router.delete('/avatar', authMiddleware, async (req, res) => {
+    try {
+        const currentRes = await db.query('SELECT avatar_url FROM users WHERE id = $1', [req.user.id]);
+        if (currentRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Користувача не знайдено' });
+        }
+
+        const previousAvatarUrl = currentRes.rows[0].avatar_url;
+        await db.query('UPDATE users SET avatar_url = NULL WHERE id = $1', [req.user.id]);
+
+        if (previousAvatarUrl) {
+            await deleteStoredFile(previousAvatarUrl);
+        }
+
+        res.json({ message: 'Аватарку успішно видалено!', avatar_url: null });
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).json({ error: 'Помилка при видаленні аватарки' });
+    }
+});
+
 router.put('/password', authMiddleware, async (req, res) => {
-    const { currentPassword, newPassword } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { currentPassword, newPassword } = body;
+
+    if (typeof currentPassword !== 'string' || !currentPassword) {
+        return res.status(400).json({ error: 'Введіть поточний пароль' });
+    }
+    const passwordError = validatePasswordStrength(newPassword);
+    if (passwordError) {
+        return res.status(400).json({ error: passwordError });
+    }
 
     try {
         const userRes = await db.query('SELECT password_hash FROM users WHERE id = $1', [req.user.id]);
         if (userRes.rows.length === 0) return res.status(404).json({ error: 'Користувача не знайдено' });
-        
+
         const user = userRes.rows[0];
-        let validPassword = false;
-
-        try {
-            validPassword = await bcrypt.compare(currentPassword, user.password_hash);
-        } catch (compareErr) {
-            validPassword = (currentPassword === user.password_hash);
-        }
-
+        const validPassword = await bcrypt.compare(currentPassword, user.password_hash);
         if (!validPassword) {
             return res.status(400).json({ error: 'Неправильний поточний пароль' });
         }
@@ -282,6 +347,22 @@ router.put('/password', authMiddleware, async (req, res) => {
     } catch (err) {
         console.error('Помилка зміни пароля:', err);
         res.status(500).json({ error: 'Помилка сервера при зміні пароля' });
+    }
+});
+
+router.get('/my-certificates', authMiddleware, async (req, res) => {
+    try {
+        const result = await db.query(`
+            SELECT id, certificate_code, course_id, course_title, student_name,
+                   issued_at, status, revoked_at
+            FROM certificates
+            WHERE student_id = $1
+            ORDER BY issued_at DESC, id DESC
+        `, [req.user.id]);
+        res.json(result.rows);
+    } catch (error) {
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при отриманні сертифікатів' });
     }
 });
 

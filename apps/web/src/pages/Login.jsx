@@ -67,7 +67,12 @@ function Login() {
                             />
                         </div>
                         <div>
-                            <label htmlFor="login-password">Пароль</label>
+                            <div className="flex items-center justify-between gap-3 mb-2">
+                                <label htmlFor="login-password" style={{ marginBottom: 0 }}>Пароль</label>
+                                <Link to="/forgot-password" className="text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline">
+                                    Забули пароль?
+                                </Link>
+                            </div>
                             <input
                                 id="login-password"
                                 type="password"
@@ -86,6 +91,11 @@ function Login() {
 
                     <p className="auth-form-footer">
                         Ще не маєте акаунту? <Link to="/register">Зареєструватися</Link>
+                    </p>
+                    <p className="auth-form-footer mt-2">
+                        <Link to="/catalog">Переглянути каталог курсів</Link>
+                        {' · '}
+                        <Link to="/verify-certificate">Перевірити сертифікат</Link>
                     </p>
                 </div>
             </div>

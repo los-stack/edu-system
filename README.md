@@ -46,7 +46,7 @@ npm run setup
 Що робить `npm run setup`:
 
 - створює ізольований локальний кластер PostgreSQL у `.local/pgdata` на `localhost:5433` (не змінює системну службу на порту 5432);
-- створює базу `edu_system_dev` і застосовує `apps/api/database/schema.sql` (12 таблиць, індекси, обмеження);
+- створює базу `edu_system_dev` і застосовує `apps/api/database/schema.sql` (15 таблиць, індекси, обмеження);
 - генерує випадкові облікові дані БД і `JWT_SECRET`, створює `apps/api/.env` та `apps/web/.env` (файли ігноруються Git);
 - перевіряє наявність таблиць, індексів і обмежень.
 
@@ -81,6 +81,7 @@ npm run dev:web
 | `npm run db:setup` | Ініціалізувати кластер (якщо треба) і застосувати `schema.sql` |
 | `npm run db:reset` | **Перестворити** локальну базу `edu_system_dev` (лише для розробки) |
 | `npm run smoke` | Smoke-перевірка API для трьох ролей (потрібен запущений API; тестові дані прибираються) |
+| `npm run test:api` | Інтеграційні тести API (Node test runner; потрібна запущена локальна БД) |
 | `npm run lint` | ESLint для `apps/web` |
 | `npm run build` | Production-збірка `apps/web` |
 
@@ -96,11 +97,25 @@ npm run dev:web
 | `JWT_SECRET` | випадковий рядок | Генерується `npm run setup`, не комітити |
 | `NODE_ENV` | `development` | `production` на сервері |
 | `LOCAL_UPLOADS` | `true` | Локальні файли в `apps/api/uploads` |
+| `FRONTEND_URL` | `http://localhost:5173` | База для посилань у листах (підтвердження email, скидання пароля, сповіщення) |
 | `CLOUDINARY_*` | відсутні | Потрібні для production-завантажень (див. `.env.example`) |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | відсутні | SMTP-сервер для листів; без `SMTP_HOST` листи локально не надсилаються |
+| `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | відсутні | Облікові дані та відправник листів |
 
 `apps/web/.env`: `VITE_API_URL=http://localhost:5000`.
 
+Без налаштованого SMTP у `development` API не падає: листи пропускаються, а посилання для підтвердження email чи скидання пароля повертаються у відповіді (`dev_url`/`dev_token`) і показуються в інтерфейсі. У `production` листи без SMTP не надсилаються, тому для робочого середовища обов’язково задайте `SMTP_*` і `FRONTEND_URL`.
+
 Файли `.env` і `.local/` ігноруються Git — не додавайте секрети до комітів.
+
+## Основні можливості
+
+- **Курси:** створення, редагування й видалення курсів, завдань і тестів; публічний каталог курсів (`/catalog`) і сторінка курсу для гостей.
+- **Оцінювання:** виставлення та редагування оцінок з історією змін (`grade_history`), коментарі, сповіщення студентам.
+- **Тести:** перевірка знань, захист від повторних спроб, редагування питань лише до першої спроби студента.
+- **Сертифікати:** реєстр сертифікатів із унікальним кодом, PDF із локальних шрифтів, публічна перевірка (`/verify-certificate`), анулювання та перевипуск.
+- **Акаунти:** підтвердження email, скидання пароля, зміна та видалення аватара, редагування профілю, відрахування студентів із курсу.
+- **Аналітика:** прогрес студентів і зведена аналітика курсу для викладача.
 
 ## Перевірки
 
@@ -108,14 +123,15 @@ npm run dev:web
 npm run lint
 npm run build
 node --check apps/api/server.js
-npm run smoke   # потрібні запущені API і локальна БД
+npm run test:api   # потрібна запущена локальна БД (npm run db:status)
+npm run smoke      # потрібні запущені API і локальна БД
 ```
 
-Автоматизований набір тестів backend ще не реалізований. `npm run smoke` — димова перевірка основних сценаріїв API для трьох ролей; вона потребує запущених API й локальної БД і прибирає тестові дані після завершення.
+`npm run test:api` запускає інтеграційний набір Node test runner: піднімає Express у процесі на випадковому порту, працює з локальною БД і прибирає тестові дані (email-префікс `itest.`) після завершення. `npm run smoke` — димова перевірка основних сценаріїв API для трьох ролей; вона потребує запущених API й локальної БД і також прибирає тестові дані.
 
 ## Розгортання
 
-Frontend розгортається на Vercel (root directory `apps/web`), backend — на Render (root directory `apps/api`). У середовищі розгортання задайте production `DATABASE_URL`, `JWT_SECRET`, `NODE_ENV=production` і облікові дані Cloudinary. Використовуйте HTTPS, `HttpOnly` cookies і дозволений CORS-origin. Не переносьте локальні `.env` чи `.env.example` у production.
+Frontend розгортається на Vercel (root directory `apps/web`), backend — на Render (root directory `apps/api`). У середовищі розгортання задайте production `DATABASE_URL`, `JWT_SECRET`, `NODE_ENV=production`, `FRONTEND_URL` (публічна адреса frontend), `SMTP_*` для листів і облікові дані Cloudinary. Використовуйте HTTPS, `HttpOnly` cookies і дозволений CORS-origin. Не переносьте локальні `.env` чи `.env.example` у production.
 
 ## Ліцензія
 

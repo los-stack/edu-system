@@ -1,14 +1,54 @@
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const db = require('../config/db');
 const authMiddleware = require('../middlewares/authMiddleware'); 
 const roleMiddleware = require('../middlewares/roleMiddleware'); 
 const requireCourseOwner = require('../middlewares/courseOwnerMiddleware');
-const { uploadCloud } = require('../config/cloudinary'); 
+const { uploadCloud, deleteStoredFile } = require('../config/cloudinary');
 const PDFDocument = require('pdfkit');
-const axios = require('axios');
+const fs = require('fs');
+const path = require('path');
 const { parseId, findCourse, isEnrolled } = require('../utils/access');
 const { getStudentProgress } = require('../utils/progress');
+const { APP_TIME_ZONE, getDateInTimeZone } = require('../utils/dates');
+const { createNotification, notifyMany, sendNotificationEmail } = require('../utils/notify');
+
+const CERTIFICATE_FONT_REGULAR = path.join(__dirname, '..', 'assets', 'fonts', 'Roboto-Regular.ttf');
+const CERTIFICATE_FONT_BOLD = path.join(__dirname, '..', 'assets', 'fonts', 'Roboto-Bold.ttf');
+
+function generateCertificateCode(year) {
+    const randomPart = crypto.randomBytes(4).toString('hex').toUpperCase();
+    return `EP-${year}-${randomPart}`;
+}
+
+async function createCertificateRecord({ executor, courseId, studentId, year, reissuedFromId = null }) {
+    const userRes = await executor.query('SELECT name FROM users WHERE id = $1', [studentId]);
+    if (userRes.rows.length === 0) return null;
+    const courseRes = await executor.query('SELECT title FROM courses WHERE id = $1', [courseId]);
+    if (courseRes.rows.length === 0) return null;
+
+    const studentName = userRes.rows[0].name;
+    const courseTitle = courseRes.rows[0].title;
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+        const code = generateCertificateCode(year);
+        try {
+            const inserted = await executor.query(
+                `INSERT INTO certificates
+                    (certificate_code, course_id, student_id, student_name, course_title, reissued_from_id)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 RETURNING *`,
+                [code, courseId, studentId, studentName, courseTitle, reissuedFromId]
+            );
+            return inserted.rows[0];
+        } catch (error) {
+            if (error.code !== '23505') throw error;
+            if (error.constraint === 'certificates_active_course_student_idx') return null;
+        }
+    }
+    return null;
+}
 
 const handleUpload = (req, res, next) => {
     uploadCloud.single('file')(req, res, (err) => {
@@ -25,7 +65,7 @@ const handleUpload = (req, res, next) => {
 router.get('/', authMiddleware, async (req, res) => {
     try {
         const query = `
-            SELECT c.id, c.title, c.description, u.name AS teacher_name 
+            SELECT c.id, c.title, c.description, c.teacher_id, u.name AS teacher_name
             FROM courses c
             JOIN users u ON c.teacher_id = u.id
             ORDER BY c.created_at DESC
@@ -84,6 +124,79 @@ router.post('/', authMiddleware, roleMiddleware, async (req, res) => {
     } catch (error) {
         console.error(error.message);
         res.status(500).json({ error: 'Помилка при створенні курсу' });
+    }
+});
+
+router.put('/:id', authMiddleware, roleMiddleware, requireCourseOwner, async (req, res) => {
+    try {
+        const courseId = req.course.id;
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const hasTitle = Object.prototype.hasOwnProperty.call(body, 'title');
+        const hasDescription = Object.prototype.hasOwnProperty.call(body, 'description');
+
+        if (!hasTitle && !hasDescription) {
+            return res.status(400).json({ error: 'Вкажіть назву або опис курсу' });
+        }
+
+        const currentRes = await db.query('SELECT title, description FROM courses WHERE id = $1', [courseId]);
+        if (currentRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Курс не знайдено' });
+        }
+        const current = currentRes.rows[0];
+
+        let nextTitle = current.title;
+        if (hasTitle) {
+            if (typeof body.title !== 'string' || !body.title.trim()) {
+                return res.status(400).json({ error: 'Назва курсу є обовʼязковою' });
+            }
+            nextTitle = body.title.trim();
+        }
+
+        let nextDescription = current.description ?? '';
+        if (hasDescription) {
+            if (body.description !== null && typeof body.description !== 'string') {
+                return res.status(400).json({ error: 'Некоректний опис курсу' });
+            }
+            nextDescription = body.description ?? '';
+        }
+
+        const updated = await db.query(
+            'UPDATE courses SET title = $1, description = $2 WHERE id = $3 RETURNING *',
+            [nextTitle, nextDescription, courseId]
+        );
+
+        res.json({
+            message: 'Курс успішно оновлено!',
+            course: updated.rows[0]
+        });
+    } catch (error) {
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при оновленні курсу' });
+    }
+});
+
+router.delete('/:id', authMiddleware, roleMiddleware, requireCourseOwner, async (req, res) => {
+    try {
+        const courseId = req.course.id;
+        const filesRes = await db.query(`
+            SELECT file_url FROM assignments WHERE course_id = $1 AND file_url IS NOT NULL
+            UNION
+            SELECT s.file_url
+            FROM submissions s
+            JOIN assignments a ON a.id = s.assignment_id
+            WHERE a.course_id = $1
+        `, [courseId]);
+
+        const deleted = await db.query('DELETE FROM courses WHERE id = $1 RETURNING id', [courseId]);
+        if (deleted.rows.length === 0) {
+            return res.status(404).json({ error: 'Курс не знайдено' });
+        }
+
+        await Promise.allSettled(filesRes.rows.map((row) => deleteStoredFile(row.file_url)));
+        res.json({ message: 'Курс успішно видалено', deleted_id: courseId });
+    } catch (error) {
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при видаленні курсу' });
     }
 });
 
@@ -156,10 +269,12 @@ router.post('/:id/assignments', authMiddleware, roleMiddleware, requireCourseOwn
                 const message = `Нове завдання: "${title.trim()}" у курсі "${req.course.title}"`;
                 const link = `/course/${courseId}`;
 
-                await Promise.all(enrollments.rows.map((row) => db.query(
-                    'INSERT INTO notifications (user_id, message, type, link) VALUES ($1, $2, $3, $4)',
-                    [row.student_id, message, 'new_assignment', link]
-                )));
+                await notifyMany(enrollments.rows.map((row) => row.student_id), {
+                    message,
+                    type: 'new_assignment',
+                    link,
+                    emailSubject: `Нове завдання в курсі "${req.course.title}"`
+                });
             }
         } catch (notifErr) {
             console.error(notifErr);
@@ -218,6 +333,104 @@ router.get('/:id/students', authMiddleware, requireCourseOwner, async (req, res)
     }
 });
 
+router.delete('/:id/students/:studentId', authMiddleware, roleMiddleware, requireCourseOwner, async (req, res) => {
+    try {
+        const courseId = req.course.id;
+        const studentId = parseId(req.params.studentId);
+        if (!studentId) {
+            return res.status(404).json({ error: 'Студента не знайдено.' });
+        }
+
+        const studentRes = await db.query('SELECT id, role FROM users WHERE id = $1', [studentId]);
+        if (studentRes.rows.length === 0 || studentRes.rows[0].role !== 'student') {
+            return res.status(404).json({ error: 'Студента не знайдено.' });
+        }
+
+        const enrolled = await isEnrolled(db, studentId, courseId);
+        if (!enrolled) {
+            return res.status(404).json({ error: 'Студента не зараховано на цей курс.' });
+        }
+
+        const outcome = await db.withTransaction(async (client) => {
+            const filesRes = await client.query(`
+                SELECT s.file_url
+                FROM submissions s
+                JOIN assignments a ON a.id = s.assignment_id
+                WHERE a.course_id = $1 AND s.student_id = $2
+            `, [courseId, studentId]);
+
+            const revokedRes = await client.query(
+                `UPDATE certificates
+                 SET status = 'revoked', revoked_at = NOW(), revoked_by = $3
+                 WHERE course_id = $1 AND student_id = $2 AND status = 'active'
+                 RETURNING certificate_code`,
+                [courseId, studentId, req.user.id]
+            );
+
+            await client.query(
+                `DELETE FROM submissions
+                 WHERE student_id = $1
+                   AND assignment_id IN (SELECT id FROM assignments WHERE course_id = $2)`,
+                [studentId, courseId]
+            );
+            await client.query(
+                `DELETE FROM grades
+                 WHERE student_id = $1
+                   AND assignment_id IN (SELECT id FROM assignments WHERE course_id = $2)`,
+                [studentId, courseId]
+            );
+            await client.query(
+                `DELETE FROM comments
+                 WHERE user_id = $1
+                   AND assignment_id IN (SELECT id FROM assignments WHERE course_id = $2)`,
+                [studentId, courseId]
+            );
+            await client.query(
+                `DELETE FROM quiz_results
+                 WHERE student_id = $1
+                   AND quiz_id IN (SELECT id FROM quizzes WHERE course_id = $2)`,
+                [studentId, courseId]
+            );
+            await client.query(
+                'DELETE FROM enrollments WHERE student_id = $1 AND course_id = $2',
+                [studentId, courseId]
+            );
+
+            const message = `Вас відраховано з курсу "${req.course.title}".`;
+            await createNotification(client, studentId, {
+                message,
+                type: 'enrollment',
+                link: `/course/${courseId}`
+            });
+
+            return {
+                files: filesRes.rows.map((row) => row.file_url),
+                revoked: revokedRes.rows.map((row) => row.certificate_code),
+                message
+            };
+        });
+
+        await Promise.allSettled(outcome.files.map((fileUrl) => deleteStoredFile(fileUrl)));
+        try {
+            await sendNotificationEmail(studentId, {
+                subject: `Відрахування з курсу "${req.course.title}"`,
+                message: outcome.message,
+                link: `/course/${courseId}`
+            });
+        } catch (mailError) {
+            console.error('Не вдалося надіслати лист про відрахування:', mailError.message);
+        }
+
+        res.json({
+            message: 'Студента відраховано з курсу.',
+            revoked_certificates: outcome.revoked
+        });
+    } catch (error) {
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при відрахуванні студента' });
+    }
+});
+
 router.get('/:id/submissions', authMiddleware, requireCourseOwner, async (req, res) => {
     try {
         const courseId = req.course.id;
@@ -227,6 +440,8 @@ router.get('/:id/submissions', authMiddleware, requireCourseOwner, async (req, r
                 s.assignment_id, 
                 s.student_id, 
                 s.file_url, 
+                s.submitted_at,
+                a.title AS assignment_title,
                 u.name AS student_name,
                 g.score,
                 g.feedback
@@ -235,6 +450,7 @@ router.get('/:id/submissions', authMiddleware, requireCourseOwner, async (req, r
             JOIN users u ON s.student_id = u.id
             LEFT JOIN grades g ON g.assignment_id = s.assignment_id AND g.student_id = s.student_id
             WHERE a.course_id = $1
+            ORDER BY s.submitted_at DESC, s.id DESC
         `, [courseId]);
 
         res.json(result.rows);
@@ -357,67 +573,298 @@ router.get('/:id/certificate', authMiddleware, async (req, res) => {
             return res.status(403).json({ error: 'Сертифікат недоступний. Виконайте всі завдання та отримайте за них оцінки.' });
         }
 
-        // Якщо перевірка пройдена — продовжуємо генерацію
-        const courseTitle = course.title;
+        // Сертифікат реєструється в БД один раз і надалі використовується повторно.
+        const year = getDateInTimeZone(new Date(), APP_TIME_ZONE).slice(0, 4);
+        let certificate = null;
+        const activeRes = await db.query(
+            "SELECT * FROM certificates WHERE course_id = $1 AND student_id = $2 AND status = 'active'",
+            [courseId, studentId]
+        );
+        if (activeRes.rows.length > 0) {
+            certificate = activeRes.rows[0];
+        } else {
+            const existingRes = await db.query(
+                'SELECT id FROM certificates WHERE course_id = $1 AND student_id = $2 LIMIT 1',
+                [courseId, studentId]
+            );
+            if (existingRes.rows.length > 0) {
+                return res.status(403).json({ error: 'Сертифікат за цим курсом було анульовано. Зверніться до викладача або адміністратора для перевипуску.' });
+            }
 
-        const userQuery = await db.query('SELECT name FROM users WHERE id = $1', [studentId]);
-        const studentName = userQuery.rows[0]?.name || 'Студент';
+            certificate = await createCertificateRecord({
+                executor: db,
+                courseId,
+                studentId,
+                year
+            });
+            if (!certificate) {
+                const concurrentRes = await db.query(
+                    "SELECT * FROM certificates WHERE course_id = $1 AND student_id = $2 AND status = 'active'",
+                    [courseId, studentId]
+                );
+                if (concurrentRes.rows.length > 0) {
+                    certificate = concurrentRes.rows[0];
+                } else {
+                    return res.status(500).json({ error: 'Не вдалося зареєструвати сертифікат' });
+                }
+            }
+        }
 
-        const doc = new PDFDocument({ layout: 'landscape', size: 'A4', margin: 0 });
+        const courseTitle = certificate.course_title;
+        const studentName = certificate.student_name;
+        const issueDate = getDateInTimeZone(new Date(certificate.issued_at), APP_TIME_ZONE);
 
+        // Шрифти читаються з репозиторію (без мережевих запитів) до надсилання
+        // заголовків, щоб помилка читання повертала звичайний JSON 500.
+        const [fontRegular, fontBold] = await Promise.all([
+            fs.promises.readFile(CERTIFICATE_FONT_REGULAR),
+            fs.promises.readFile(CERTIFICATE_FONT_BOLD)
+        ]);
+
+        const pdfBuffer = await new Promise((resolve, reject) => {
+            const doc = new PDFDocument({ layout: 'landscape', size: 'A4', margin: 0 });
+            const chunks = [];
+
+            doc.on('data', (chunk) => chunks.push(chunk));
+            doc.on('end', () => resolve(Buffer.concat(chunks)));
+            doc.on('error', reject);
+
+            doc.registerFont('Roboto-Regular', fontRegular);
+            doc.registerFont('Roboto-Bold', fontBold);
+
+            doc.rect(20, 20, doc.page.width - 40, doc.page.height - 40).lineWidth(4).stroke('#2563eb');
+            doc.rect(26, 26, doc.page.width - 52, doc.page.height - 52).lineWidth(1).stroke('#94a3b8');
+
+            doc.font('Roboto-Bold').fontSize(20).fillColor('#2563eb').text('EPlatform', 50, 50, { align: 'left' });
+
+            const centerXOptions = { align: 'center', width: doc.page.width };
+
+            doc.font('Roboto-Bold').fontSize(45).fillColor('#0f172a').text('СЕРТИФІКАТ', 0, 130, centerXOptions);
+            doc.font('Roboto-Regular').fontSize(16).fillColor('#64748b').text('ПРО УСПІШНЕ ПРОХОДЖЕННЯ КУРСУ', 0, 185, { ...centerXOptions, characterSpacing: 2 });
+
+            doc.font('Roboto-Regular').fontSize(18).fillColor('#334155').text('Цим підтверджується, що', 0, 250, centerXOptions);
+
+            doc.font('Roboto-Bold').fontSize(40).fillColor('#2563eb').text(studentName, 0, 285, centerXOptions);
+
+            doc.font('Roboto-Regular').fontSize(18).fillColor('#334155').text('успішно завершив(ла) навчання за програмою курсу', 0, 350, centerXOptions);
+
+            doc.font('Roboto-Bold').fontSize(26).fillColor('#0f172a').text(`«${courseTitle}»`, 0, 385, centerXOptions);
+
+            const bottomY = 490;
+            const footerLineLength = 200;
+            const leftFooterX = 80;
+            const rightFooterX = doc.page.width - 80 - footerLineLength;
+
+            doc.font('Roboto-Regular').fontSize(14).fillColor('#64748b');
+
+            const [issueYear, issueMonth, issueDay] = issueDate.split('-');
+            const currentDate = `${issueDay}.${issueMonth}.${issueYear}`;
+            const certId = `ID: ${certificate.certificate_code}`;
+
+            doc.text('Дата видачі:', leftFooterX, bottomY);
+            doc.font('Roboto-Bold').text(currentDate, leftFooterX + 85, bottomY);
+            doc.moveTo(leftFooterX, bottomY + 20).lineTo(leftFooterX + footerLineLength, bottomY + 20).lineWidth(1).stroke('#cbd5e1');
+
+            doc.font('Roboto-Regular').text(certId, leftFooterX, bottomY + 30);
+
+            doc.moveTo(rightFooterX, bottomY + 20).lineTo(rightFooterX + footerLineLength, bottomY + 20).lineWidth(1).stroke('#cbd5e1');
+            doc.text('Підпис викладача', rightFooterX, bottomY + 25, { align: 'center', width: footerLineLength });
+
+            doc.end();
+        });
+
+        const encodedTitle = encodeURIComponent(courseTitle);
         res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `attachment; filename=Certificate_${encodeURIComponent(courseTitle)}.pdf`);
-        doc.pipe(res);
-
-        const fontRegular = await axios.get('https://github.com/googlefonts/roboto/raw/main/src/hinted/Roboto-Regular.ttf', { responseType: 'arraybuffer' });
-        const fontBold = await axios.get('https://github.com/googlefonts/roboto/raw/main/src/hinted/Roboto-Bold.ttf', { responseType: 'arraybuffer' });
-        
-        doc.registerFont('Roboto-Regular', fontRegular.data);
-        doc.registerFont('Roboto-Bold', fontBold.data);
-
-        doc.rect(20, 20, doc.page.width - 40, doc.page.height - 40).lineWidth(4).stroke('#2563eb');
-        doc.rect(26, 26, doc.page.width - 52, doc.page.height - 52).lineWidth(1).stroke('#94a3b8');
-
-        doc.font('Roboto-Bold').fontSize(20).fillColor('#2563eb').text('EPlatform', 50, 50, { align: 'left' });
-
-        const centerXOptions = { align: 'center', width: doc.page.width };
-
-        doc.font('Roboto-Bold').fontSize(45).fillColor('#0f172a').text('СЕРТИФІКАТ', 0, 130, centerXOptions);
-        doc.font('Roboto-Regular').fontSize(16).fillColor('#64748b').text('ПРО УСПІШНЕ ПРОХОДЖЕННЯ КУРСУ', 0, 185, { ...centerXOptions, characterSpacing: 2 });
-        
-        doc.font('Roboto-Regular').fontSize(18).fillColor('#334155').text('Цим підтверджується, що', 0, 250, centerXOptions);
-        
-        doc.font('Roboto-Bold').fontSize(40).fillColor('#2563eb').text(studentName, 0, 285, centerXOptions);
-        
-        doc.font('Roboto-Regular').fontSize(18).fillColor('#334155').text('успішно завершив(ла) навчання за програмою курсу', 0, 350, centerXOptions);
-        
-        doc.font('Roboto-Bold').fontSize(26).fillColor('#0f172a').text(`«${courseTitle}»`, 0, 385, centerXOptions);
-
-        const bottomY = 490;
-        const footerLineLength = 200;
-        const leftFooterX = 80;
-        const rightFooterX = doc.page.width - 80 - footerLineLength;
-
-        doc.font('Roboto-Regular').fontSize(14).fillColor('#64748b');
-        
-        const currentDate = new Date().toLocaleDateString('uk-UA');
-        const certId = `ID: EP-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-
-        doc.text('Дата видачі:', leftFooterX, bottomY);
-        doc.font('Roboto-Bold').text(currentDate, leftFooterX + 85, bottomY);
-        doc.moveTo(leftFooterX, bottomY + 20).lineTo(leftFooterX + footerLineLength, bottomY + 20).lineWidth(1).stroke('#cbd5e1');
-        
-        doc.font('Roboto-Regular').text(certId, leftFooterX, bottomY + 30);
-
-        doc.moveTo(rightFooterX, bottomY + 20).lineTo(rightFooterX + footerLineLength, bottomY + 20).lineWidth(1).stroke('#cbd5e1');
-        doc.text('Підпис викладача', rightFooterX, bottomY + 25, { align: 'center', width: footerLineLength }); 
-
-        doc.end();
+        res.setHeader(
+            'Content-Disposition',
+            `attachment; filename="Certificate_${courseId}.pdf"; filename*=UTF-8''Certificate_${encodedTitle}.pdf`
+        );
+        res.setHeader('Content-Length', pdfBuffer.length);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.status(200).end(pdfBuffer);
     } catch (error) {
         console.error(error);
         if (!res.headersSent) {
             res.status(500).json({ error: 'Помилка при генерації сертифіката' });
+        } else if (!res.writableEnded) {
+            res.end();
         }
+    }
+});
+
+router.get('/:id/certificates', authMiddleware, requireCourseOwner, async (req, res) => {
+    try {
+        const courseId = req.course.id;
+        const result = await db.query(`
+            SELECT c.id, c.certificate_code, c.course_id, c.student_id, c.student_name,
+                   c.course_title, c.issued_at, c.status, c.revoked_at, c.revoked_by,
+                   c.reissued_from_id, u.email AS student_email
+            FROM certificates c
+            JOIN users u ON u.id = c.student_id
+            WHERE c.course_id = $1
+            ORDER BY c.issued_at DESC, c.id DESC
+        `, [courseId]);
+        res.json(result.rows);
+    } catch (error) {
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при отриманні сертифікатів курсу' });
+    }
+});
+
+router.post('/:id/certificates/:certificateId/revoke', authMiddleware, roleMiddleware, requireCourseOwner, async (req, res) => {
+    try {
+        const courseId = req.course.id;
+        const certificateId = parseId(req.params.certificateId);
+        if (!certificateId) {
+            return res.status(404).json({ error: 'Сертифікат не знайдено.' });
+        }
+
+        const outcome = await db.withTransaction(async (client) => {
+            const certRes = await client.query(
+                'SELECT * FROM certificates WHERE id = $1 AND course_id = $2 FOR UPDATE',
+                [certificateId, courseId]
+            );
+            if (certRes.rows.length === 0) {
+                return { status: 404, body: { error: 'Сертифікат не знайдено.' } };
+            }
+            const certificate = certRes.rows[0];
+            if (certificate.status === 'revoked') {
+                return { status: 400, body: { error: 'Сертифікат уже анульовано.' } };
+            }
+
+            const updatedRes = await client.query(
+                `UPDATE certificates
+                 SET status = 'revoked', revoked_at = NOW(), revoked_by = $2
+                 WHERE id = $1
+                 RETURNING *`,
+                [certificateId, req.user.id]
+            );
+            const message = `Сертифікат за курсом "${certificate.course_title}" (код ${certificate.certificate_code}) анульовано.`;
+            await createNotification(client, certificate.student_id, {
+                message,
+                type: 'certificate',
+                link: `/certificates?code=${certificate.certificate_code}`
+            });
+
+            return {
+                status: 200,
+                body: { message: 'Сертифікат анульовано.', certificate: updatedRes.rows[0] },
+                studentId: certificate.student_id,
+                notificationMessage: message
+            };
+        });
+
+        if (outcome.status === 200) {
+            try {
+                await sendNotificationEmail(outcome.studentId, {
+                    subject: `Сертифікат анульовано — ${outcome.body.certificate.course_title}`,
+                    message: outcome.notificationMessage,
+                    link: `/certificates?code=${outcome.body.certificate.certificate_code}`
+                });
+            } catch (mailError) {
+                console.error('Не вдалося надіслати лист про анулювання сертифіката:', mailError.message);
+            }
+        }
+
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при анулюванні сертифіката' });
+    }
+});
+
+router.post('/:id/certificates/:certificateId/reissue', authMiddleware, roleMiddleware, requireCourseOwner, async (req, res) => {
+    try {
+        const courseId = req.course.id;
+        const certificateId = parseId(req.params.certificateId);
+        if (!certificateId) {
+            return res.status(404).json({ error: 'Сертифікат не знайдено.' });
+        }
+
+        const existingRes = await db.query(
+            'SELECT * FROM certificates WHERE id = $1 AND course_id = $2',
+            [certificateId, courseId]
+        );
+        if (existingRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Сертифікат не знайдено.' });
+        }
+
+        const existing = existingRes.rows[0];
+        const studentId = existing.student_id;
+
+        const enrolled = await isEnrolled(db, studentId, courseId);
+        if (!enrolled) {
+            return res.status(400).json({ error: 'Студент більше не зарахований на курс.' });
+        }
+        const progress = await getStudentProgress(db, studentId, courseId);
+        if (!progress || !progress.is_complete) {
+            return res.status(400).json({ error: 'Студент ще не завершив курс, тому перевипуск неможливий.' });
+        }
+
+        const year = getDateInTimeZone(new Date(), APP_TIME_ZONE).slice(0, 4);
+        const outcome = await db.withTransaction(async (client) => {
+            const lockedRes = await client.query(
+                'SELECT * FROM certificates WHERE id = $1 AND course_id = $2 FOR UPDATE',
+                [certificateId, courseId]
+            );
+            if (lockedRes.rows.length === 0) {
+                return { status: 404, body: { error: 'Сертифікат не знайдено.' } };
+            }
+            if (lockedRes.rows[0].status === 'active') {
+                await client.query(
+                    `UPDATE certificates
+                     SET status = 'revoked', revoked_at = NOW(), revoked_by = $2
+                     WHERE id = $1`,
+                    [certificateId, req.user.id]
+                );
+            }
+
+            const created = await createCertificateRecord({
+                executor: client,
+                courseId,
+                studentId,
+                year,
+                reissuedFromId: certificateId
+            });
+            if (!created) {
+                const error = new Error('Не вдалося створити сертифікат');
+                error.code = 'CERT_CREATE_FAILED';
+                throw error;
+            }
+
+            const message = `Вам перевипущено сертифікат за курсом "${created.course_title}" (код ${created.certificate_code}).`;
+            await createNotification(client, studentId, {
+                message,
+                type: 'certificate',
+                link: `/certificates?code=${created.certificate_code}`
+            });
+
+            return {
+                status: 201,
+                body: { message: 'Сертифікат успішно перевипущено.', certificate: created },
+                notificationMessage: message
+            };
+        });
+
+        if (outcome.status === 201) {
+            try {
+                await sendNotificationEmail(existing.student_id, {
+                    subject: `Сертифікат перевипущено — ${outcome.body.certificate.course_title}`,
+                    message: outcome.notificationMessage,
+                    link: `/certificates?code=${outcome.body.certificate.certificate_code}`
+                });
+            } catch (mailError) {
+                console.error('Не вдалося надіслати лист про перевипуск сертифіката:', mailError.message);
+            }
+        }
+
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        if (error.code === 'CERT_CREATE_FAILED') {
+            return res.status(500).json({ error: 'Не вдалося створити новий сертифікат' });
+        }
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при перевипуску сертифіката' });
     }
 });
 

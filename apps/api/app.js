@@ -43,6 +43,9 @@ app.use('/api/quizzes', quizRoutes);
 const notificationRoutes = require('./routes/notifications');
 app.use('/api/notifications', notificationRoutes);
 
+const publicRoutes = require('./routes/public');
+app.use('/api/public', publicRoutes);
+
 app.get('/', (req, res) => {
     res.send('Привіт! Сервер інформаційної системи успішно працює!');
 });

@@ -1,5 +1,31 @@
 import React, { useState, useCallback, memo } from 'react';
 
+const EMPTY_QUESTION = () => ({ question_text: '', options: ['', ''], correct_option_index: 0 });
+
+function mapQuizQuestions(quiz) {
+    if (!quiz || !Array.isArray(quiz.questions) || quiz.questions.length === 0) {
+        return [EMPTY_QUESTION()];
+    }
+    return quiz.questions.map((question) => {
+        const options = Array.isArray(question.options) && question.options.length >= 2
+            ? question.options.map((option) => (
+                typeof option === 'string' ? option : (option.answer_text ?? option.text ?? '')
+            ))
+            : ['', ''];
+        const rawIndex = Number.isInteger(question.correct_option_index)
+            ? question.correct_option_index
+            : Number.isInteger(question.options?.findIndex?.((o) => o?.is_correct))
+                ? question.options.findIndex((o) => o?.is_correct)
+                : 0;
+        const correctIndex = rawIndex >= 0 && rawIndex < options.length ? rawIndex : 0;
+        return {
+            question_text: question.question_text || question.text || '',
+            options,
+            correct_option_index: correctIndex
+        };
+    });
+}
+
 const QuestionItem = memo(({ 
     q, qIndex, isExpanded, onToggle, handleQuestionChange, handleOptionChange, 
     setCorrectOption, addOption, removeOption, removeQuestion, canRemoveQuestion 
@@ -84,13 +110,13 @@ const QuestionItem = memo(({
     );
 });
 
-function CreateQuizModal({ isOpen, onClose, onCreate }) {
-    const [title, setTitle] = useState('');
-    const [description, setDescription] = useState('');
+function CreateQuizModal({ isOpen, onClose, onCreate, onUpdate = null, quiz = null }) {
+    const isEdit = Boolean(quiz);
+    const questionsLocked = isEdit && Number(quiz?.attempts_count || 0) > 0;
+    const [title, setTitle] = useState(quiz?.title || '');
+    const [description, setDescription] = useState(quiz?.description || '');
     const [expandedIndex, setExpandedIndex] = useState(0); 
-    const [questions, setQuestions] = useState([
-        { question_text: '', options: ['', ''], correct_option_index: 0 }
-    ]);
+    const [questions, setQuestions] = useState(() => mapQuizQuestions(quiz));
 
     const toggleExpand = useCallback((index) => {
         setExpandedIndex(prev => prev === index ? -1 : index);
@@ -150,7 +176,7 @@ function CreateQuizModal({ isOpen, onClose, onCreate }) {
         setQuestions(prev => {
             const newIndex = prev.length;
             setExpandedIndex(newIndex); 
-            return [...prev, { question_text: '', options: ['', ''], correct_option_index: 0 }];
+            return [...prev, EMPTY_QUESTION()];
         });
     }, []);
 
@@ -161,6 +187,13 @@ function CreateQuizModal({ isOpen, onClose, onCreate }) {
 
     const handleSubmit = (e) => {
         e.preventDefault();
+
+        if (questionsLocked) {
+            if (isEdit && onUpdate) {
+                onUpdate({ title, description });
+            }
+            return;
+        }
         
         for (let i = 0; i < questions.length; i++) {
             if (!questions[i].question_text.trim()) {
@@ -175,17 +208,25 @@ function CreateQuizModal({ isOpen, onClose, onCreate }) {
             }
         }
 
+        if (isEdit && onUpdate) {
+            onUpdate({ title, description, questions });
+            return;
+        }
         onCreate({ title, description, questions });
     };
 
     if (!isOpen) return null;
 
+    const attemptsCount = Number(quiz?.attempts_count || 0);
+
     return (
         <div className="modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6">
             <div className="modal-panel w-full max-w-3xl flex flex-col max-h-full">
                 <div className="px-6 py-5 border-b border-zinc-100 dark:border-zinc-800 flex justify-between items-center bg-zinc-50/50 dark:bg-transparent shrink-0">
-                    <h3 className="text-xl font-bold text-zinc-900 dark:text-white tracking-tight">Створити новий тест</h3>
-                    <button onClick={onClose} className="text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors p-2 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800">
+                    <h3 className="text-xl font-bold text-zinc-900 dark:text-white tracking-tight">
+                        {isEdit ? 'Редагувати тест' : 'Створити новий тест'}
+                    </h3>
+                    <button onClick={onClose} className="text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors p-2 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800" aria-label="Закрити">
                         <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12"></path></svg>
                     </button>
                 </div>
@@ -203,29 +244,37 @@ function CreateQuizModal({ isOpen, onClose, onCreate }) {
                             </div>
                         </div>
 
-                        <div className="space-y-4">
-                            {questions.map((q, qIndex) => (
-                                <QuestionItem 
-                                    key={qIndex} 
-                                    q={q} 
-                                    qIndex={qIndex} 
-                                    isExpanded={expandedIndex === qIndex}
-                                    onToggle={toggleExpand}
-                                    handleQuestionChange={handleQuestionChange}
-                                    handleOptionChange={handleOptionChange}
-                                    setCorrectOption={setCorrectOption}
-                                    addOption={addOption}
-                                    removeOption={removeOption}
-                                    removeQuestion={removeQuestion}
-                                    canRemoveQuestion={questions.length > 1}
-                                />
-                            ))}
-                        </div>
+                        {questionsLocked ? (
+                            <div className="rounded-2xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 p-5 text-sm font-medium text-amber-800 dark:text-amber-200">
+                                Тест уже має спроби студентів ({attemptsCount}). Питання та варіанти відповідей заблоковані для редагування, щоб не спотворити вже отримані результати. Ви можете змінити лише назву й опис.
+                            </div>
+                        ) : (
+                            <>
+                                <div className="space-y-4">
+                                    {questions.map((q, qIndex) => (
+                                        <QuestionItem
+                                            key={qIndex}
+                                            q={q}
+                                            qIndex={qIndex}
+                                            isExpanded={expandedIndex === qIndex}
+                                            onToggle={toggleExpand}
+                                            handleQuestionChange={handleQuestionChange}
+                                            handleOptionChange={handleOptionChange}
+                                            setCorrectOption={setCorrectOption}
+                                            addOption={addOption}
+                                            removeOption={removeOption}
+                                            removeQuestion={removeQuestion}
+                                            canRemoveQuestion={questions.length > 1}
+                                        />
+                                    ))}
+                                </div>
 
-                        <button type="button" onClick={addQuestion} className="w-full py-4 border-2 border-dashed border-blue-300 dark:border-blue-800 rounded-2xl text-blue-600 dark:text-blue-400 font-bold hover:bg-blue-50 dark:hover:bg-blue-900/10 transition-colors flex items-center justify-center gap-2">
-                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4"></path></svg>
-                            Додати питання
-                        </button>
+                                <button type="button" onClick={addQuestion} className="w-full py-4 border-2 border-dashed border-blue-300 dark:border-blue-800 rounded-2xl text-blue-600 dark:text-blue-400 font-bold hover:bg-blue-50 dark:hover:bg-blue-900/10 transition-colors flex items-center justify-center gap-2">
+                                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4"></path></svg>
+                                    Додати питання
+                                </button>
+                            </>
+                        )}
                     </form>
                 </div>
                 
@@ -233,7 +282,7 @@ function CreateQuizModal({ isOpen, onClose, onCreate }) {
                     <button type="button" onClick={onClose} className="px-6 py-2.5 text-sm font-bold text-zinc-700 dark:text-zinc-300 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-700 transition-colors">Скасувати</button>
                     <button type="submit" form="quizForm" className="px-8 py-2.5 text-sm font-bold text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors shadow-md shadow-blue-600/20 dark:shadow-none flex items-center gap-2">
                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"></path></svg>
-                        Зберегти тест
+                        {isEdit ? 'Зберегти зміни' : 'Зберегти тест'}
                     </button>
                 </div>
             </div>

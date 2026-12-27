@@ -39,6 +39,16 @@ function main() {
     `JWT_SECRET=${jwtSecret}`,
     'NODE_ENV=development',
     'LOCAL_UPLOADS=true',
+    'FRONTEND_URL=http://localhost:5173',
+    '',
+    '# SMTP (необов’язково). Без SMTP у development листи не надсилаються,',
+    '# а dev-посилання повертаються у відповіді API.',
+    '# SMTP_HOST=',
+    '# SMTP_PORT=587',
+    '# SMTP_SECURE=false',
+    '# SMTP_USER=',
+    '# SMTP_PASS=',
+    '# SMTP_FROM=EPlatform <no-reply@example.com>',
     ''
   ].join('\n');
 

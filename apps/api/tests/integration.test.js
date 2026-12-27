@@ -1,11 +1,14 @@
 'use strict';
 
 /**
- * Інтеграційні тести T2.1–T2.8.
+ * Інтеграційні тести T2.1–T3.5.
  *
  * Запускають Express-застосунок у процесі на випадковому порту та працюють із
  * локальною БД із apps/api/.env (кластер має бути запущений: npm run db:status).
  * Тестові дані мають email-префікс itest. і видаляються у after().
+ *
+ * Листи під час тестів ніколи не надсилаються реальним SMTP: SMTP_HOST
+ * прибирається для процесу, а доставка перевіряється через тестовий транспорт.
  *
  * Команда: npm run test:api (або npm --prefix apps/api test).
  */
@@ -19,8 +22,12 @@ const { pathToFileURL } = require('url');
 
 require('dotenv').config({ path: path.join(__dirname, '..', '.env'), quiet: true });
 
+process.env.NODE_ENV = 'test';
+delete process.env.SMTP_HOST;
+
 const app = require('../app');
 const db = require('../config/db');
+const mailer = require('../config/mailer');
 const { APP_TIME_ZONE, getDateInTimeZone, addDaysToDateString } = require('../utils/dates');
 const { calculateProgressPercentage, getStudentProgress } = require('../utils/progress');
 
@@ -115,7 +122,11 @@ function makeForm(fields = {}, file = null) {
         form.append(key, value);
     }
     if (file) {
-        form.append(file.field || 'file', new Blob([file.content || 'test file'], { type: 'text/plain' }), file.name);
+        form.append(
+            file.field || 'file',
+            new Blob([file.content || 'test file'], { type: file.type || 'text/plain' }),
+            file.name
+        );
     }
     return form;
 }
@@ -1234,4 +1245,1527 @@ test('T2.8: політика адміністратора узгоджена м�
     assert.equal(deleteTemp.status, 200);
     const tempGone = await db.query('SELECT id FROM users WHERE id = $1', [tmp.id]);
     assert.equal(tempGone.rows.length, 0);
+});
+
+test('T3.1: керування ролями, захист останнього адміна й миттєве оновлення прав', async () => {
+    // Адмін не може понизити або видалити самого себе
+    const selfDemote = await api(`/api/admin/users/${admin.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { role: 'student' }
+    });
+    assert.equal(selfDemote.status, 403);
+    const adminAfterSelfDemote = await db.query('SELECT role FROM users WHERE id = $1', [admin.id]);
+    assert.equal(adminAfterSelfDemote.rows[0].role, 'admin');
+
+    const selfDelete = await api(`/api/admin/users/${admin.id}`, {
+        method: 'DELETE',
+        session: adminSession
+    });
+    assert.equal(selfDelete.status, 403);
+
+    const adminCountBefore = await db.query("SELECT COUNT(*)::int AS count FROM users WHERE role = 'admin'");
+    assert.ok(adminCountBefore.rows[0].count >= 1);
+
+    // Другий адмін: сам себе понизити не може навіть коли адмінів > 1
+    const admin2 = await registerUser('admin2', 'ITest Admin Two', 'student');
+    await db.query("UPDATE users SET role = 'admin' WHERE id = $1", [admin2.id]);
+    admin2.role = 'admin';
+    const admin2Session = await loginUser(admin2);
+
+    const admin2SelfDemote = await api(`/api/admin/users/${admin2.id}/role`, {
+        method: 'PUT',
+        session: admin2Session,
+        json: { role: 'teacher' }
+    });
+    assert.equal(admin2SelfDemote.status, 403);
+
+    // Інший адмін може понизити адміна2; його сесія одразу втрачає адмін-права
+    const demoteAdmin2 = await api(`/api/admin/users/${admin2.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { role: 'teacher' }
+    });
+    assert.equal(demoteAdmin2.status, 200, JSON.stringify(demoteAdmin2.data));
+    assert.equal(demoteAdmin2.data.user.role, 'teacher');
+
+    const admin2Users = await api('/api/admin/users', { session: admin2Session });
+    assert.equal(admin2Users.status, 403);
+    const admin2Profile = await api('/api/users/profile', { session: admin2Session });
+    assert.equal(admin2Profile.status, 200);
+    assert.equal(admin2Profile.data.role, 'teacher');
+
+    // Видаляти адміністраторів не можна; некоректний id → 404
+    const admin3 = await registerUser('admin3', 'ITest Admin Three', 'student');
+    await db.query("UPDATE users SET role = 'admin' WHERE id = $1", [admin3.id]);
+    const deleteOtherAdmin = await api(`/api/admin/users/${admin3.id}`, {
+        method: 'DELETE',
+        session: adminSession
+    });
+    assert.equal(deleteOtherAdmin.status, 403);
+    const deleteBadId = await api('/api/admin/users/not-a-number', {
+        method: 'DELETE',
+        session: adminSession
+    });
+    assert.equal(deleteBadId.status, 404);
+
+    // Пониження адміна3 залишає одного адміна; останнього адміна понизити неможливо
+    const demoteAdmin3 = await api(`/api/admin/users/${admin3.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { role: 'teacher' }
+    });
+    assert.equal(demoteAdmin3.status, 200, JSON.stringify(demoteAdmin3.data));
+    const adminCountAfter = await db.query("SELECT COUNT(*)::int AS count FROM users WHERE role = 'admin'");
+    assert.equal(adminCountAfter.rows[0].count, 1);
+
+    const lastAdminDemote = await api(`/api/admin/users/${admin.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { role: 'teacher' }
+    });
+    assert.equal(lastAdminDemote.status, 403);
+
+    // Зміна ролі діє без повторного входу; після видалення стара сесія → 401
+    const roleTarget = await registerUser('roleeffect', 'ITest Role Effect', 'student');
+    const roleSession = await loginUser(roleTarget);
+
+    const beforePromotion = await api('/api/courses', {
+        method: 'POST',
+        session: roleSession,
+        json: { title: 'ITest Before Promotion', description: '' }
+    });
+    assert.equal(beforePromotion.status, 403);
+
+    const promote = await api(`/api/admin/users/${roleTarget.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { role: 'teacher' }
+    });
+    assert.equal(promote.status, 200, JSON.stringify(promote.data));
+
+    const profileAfterPromotion = await api('/api/users/profile', { session: roleSession });
+    assert.equal(profileAfterPromotion.status, 200);
+    assert.equal(profileAfterPromotion.data.role, 'teacher');
+
+    const afterPromotion = await api('/api/courses', {
+        method: 'POST',
+        session: roleSession,
+        json: { title: `ITest Promoted Course ${stamp}`, description: '' }
+    });
+    assert.equal(afterPromotion.status, 201, JSON.stringify(afterPromotion.data));
+
+    const demoteTarget = await api(`/api/admin/users/${roleTarget.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { role: 'student' }
+    });
+    assert.equal(demoteTarget.status, 200, JSON.stringify(demoteTarget.data));
+
+    const afterDemotion = await api('/api/courses', {
+        method: 'POST',
+        session: roleSession,
+        json: { title: 'ITest After Demotion', description: '' }
+    });
+    assert.equal(afterDemotion.status, 403);
+
+    const deleteRoleTarget = await api(`/api/admin/users/${roleTarget.id}`, {
+        method: 'DELETE',
+        session: adminSession
+    });
+    assert.equal(deleteRoleTarget.status, 200);
+
+    const staleSessionProfile = await api('/api/users/profile', { session: roleSession });
+    assert.equal(staleSessionProfile.status, 401);
+});
+
+test('T3.2: завантаження, заміна та видалення аватара з валідацією файлу', async () => {
+    const avatarUser = await registerUser('avatar', 'ITest Avatar User', 'student');
+    const avatarSession = await loginUser(avatarUser);
+    const minimalPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+    );
+
+    const unauthUpload = await api('/api/users/avatar', {
+        method: 'POST',
+        form: makeForm({}, { field: 'avatar', name: 'avatar.png', content: minimalPng, type: 'image/png' })
+    });
+    assert.equal(unauthUpload.status, 401);
+
+    const uploadsBefore = uploadListing().length;
+
+    const invalidFiles = [
+        { name: 'notes.txt', content: 'not an image', type: 'text/plain' },
+        { name: 'animated.gif', content: minimalPng, type: 'image/gif' },
+        { name: 'vector.svg', content: '<svg></svg>', type: 'image/svg+xml' },
+        { name: 'disguised.png', content: 'not an image', type: 'text/plain' }
+    ];
+    for (const file of invalidFiles) {
+        const res = await api('/api/users/avatar', {
+            method: 'POST',
+            session: avatarSession,
+            form: makeForm({}, { field: 'avatar', ...file })
+        });
+        assert.equal(res.status, 400, `invalid avatar ${file.name}: ${JSON.stringify(res.data)}`);
+    }
+    assert.equal(uploadListing().length, uploadsBefore);
+
+    const oversized = await api('/api/users/avatar', {
+        method: 'POST',
+        session: avatarSession,
+        form: makeForm({}, {
+            field: 'avatar',
+            name: 'too-big.png',
+            content: Buffer.alloc(2 * 1024 * 1024 + 1, 0),
+            type: 'image/png'
+        })
+    });
+    assert.equal(oversized.status, 400);
+    assert.equal(uploadListing().length, uploadsBefore);
+
+    const uploadPng = await api('/api/users/avatar', {
+        method: 'POST',
+        session: avatarSession,
+        form: makeForm({}, { field: 'avatar', name: 'avatar.png', content: minimalPng, type: 'image/png' })
+    });
+    assert.equal(uploadPng.status, 200, JSON.stringify(uploadPng.data));
+    assert.match(uploadPng.data.avatar_url, /^\/uploads\/avatar-\d+-[A-Za-z0-9-]+\.png$/);
+    trackUpload(uploadPng.data.avatar_url);
+    const firstAvatarFile = path.join(UPLOADS_DIR, path.basename(uploadPng.data.avatar_url));
+    assert.equal(fs.existsSync(firstAvatarFile), true);
+
+    const profileWithAvatar = await api('/api/users/profile', { session: avatarSession });
+    assert.equal(profileWithAvatar.status, 200);
+    assert.equal(profileWithAvatar.data.avatar_url, uploadPng.data.avatar_url);
+
+    const servedAvatar = await fetch(`${baseUrl}${uploadPng.data.avatar_url}`);
+    assert.equal(servedAvatar.status, 200);
+    assert.match(servedAvatar.headers.get('content-type') || '', /^image\/png/);
+
+    const uploadJpg = await api('/api/users/avatar', {
+        method: 'POST',
+        session: avatarSession,
+        form: makeForm({}, { field: 'avatar', name: 'NEW.JPG', content: minimalPng, type: 'image/jpeg' })
+    });
+    assert.equal(uploadJpg.status, 200, JSON.stringify(uploadJpg.data));
+    assert.match(uploadJpg.data.avatar_url, /^\/uploads\/avatar-\d+-[A-Za-z0-9-]+\.jpg$/);
+    trackUpload(uploadJpg.data.avatar_url);
+    const secondAvatarFile = path.join(UPLOADS_DIR, path.basename(uploadJpg.data.avatar_url));
+    assert.equal(fs.existsSync(secondAvatarFile), true);
+    assert.equal(fs.existsSync(firstAvatarFile), false);
+
+    const uploadWebp = await api('/api/users/avatar', {
+        method: 'POST',
+        session: avatarSession,
+        form: makeForm({}, { field: 'avatar', name: 'avatar.webp', content: minimalPng, type: 'image/webp' })
+    });
+    assert.equal(uploadWebp.status, 200, JSON.stringify(uploadWebp.data));
+    assert.match(uploadWebp.data.avatar_url, /^\/uploads\/avatar-\d+-[A-Za-z0-9-]+\.webp$/);
+    trackUpload(uploadWebp.data.avatar_url);
+    const thirdAvatarFile = path.join(UPLOADS_DIR, path.basename(uploadWebp.data.avatar_url));
+    assert.equal(fs.existsSync(thirdAvatarFile), true);
+    assert.equal(fs.existsSync(secondAvatarFile), false);
+
+    // Невдале завантаження не видаляє поточний аватар
+    const failedReplace = await api('/api/users/avatar', {
+        method: 'POST',
+        session: avatarSession,
+        form: makeForm({}, { field: 'avatar', name: 'bad.txt', content: 'nope', type: 'text/plain' })
+    });
+    assert.equal(failedReplace.status, 400);
+    const profileAfterFailed = await api('/api/users/profile', { session: avatarSession });
+    assert.equal(profileAfterFailed.data.avatar_url, uploadWebp.data.avatar_url);
+    assert.equal(fs.existsSync(thirdAvatarFile), true);
+
+    const deleteAvatar = await api('/api/users/avatar', {
+        method: 'DELETE',
+        session: avatarSession
+    });
+    assert.equal(deleteAvatar.status, 200, JSON.stringify(deleteAvatar.data));
+    assert.equal(deleteAvatar.data.avatar_url, null);
+    assert.equal(fs.existsSync(thirdAvatarFile), false);
+    const profileAfterDelete = await api('/api/users/profile', { session: avatarSession });
+    assert.equal(profileAfterDelete.data.avatar_url, null);
+
+    const deleteAgain = await api('/api/users/avatar', { method: 'DELETE', session: avatarSession });
+    assert.equal(deleteAgain.status, 200);
+    assert.equal(deleteAgain.data.avatar_url, null);
+
+    const unauthDelete = await api('/api/users/avatar', { method: 'DELETE' });
+    assert.equal(unauthDelete.status, 401);
+});
+
+test('T3.3: аналітика курсу узгоджена з прогресом і недоступна студентам', async () => {
+    const analyticsCourseRes = await api('/api/courses', {
+        method: 'POST',
+        session: t2.session,
+        json: { title: `ITest Analytics Course ${stamp}`, description: '<p>Analytics</p>' }
+    });
+    assert.equal(analyticsCourseRes.status, 201, JSON.stringify(analyticsCourseRes.data));
+    const analyticsCourse = analyticsCourseRes.data.course;
+
+    for (const student of [s4, s5]) {
+        const enroll = await api(`/api/courses/${analyticsCourse.id}/enroll`, {
+            method: 'POST',
+            session: student.session
+        });
+        assert.equal(enroll.status, 201, JSON.stringify(enroll.data));
+    }
+
+    const analyticsAssignmentRes = await api(`/api/courses/${analyticsCourse.id}/assignments`, {
+        method: 'POST',
+        session: t2.session,
+        form: makeForm({ title: 'ITest Analytics Assignment', description: 'x', due_date: '2027-12-31' })
+    });
+    assert.equal(analyticsAssignmentRes.status, 201, JSON.stringify(analyticsAssignmentRes.data));
+    const analyticsAssignment = analyticsAssignmentRes.data.assignment;
+
+    const initial = await api(`/api/courses/${analyticsCourse.id}/analytics`, { session: t2.session });
+    assert.equal(initial.status, 200);
+    assert.deepEqual(initial.data, {
+        enrolledStudents: 2,
+        pendingReviews: 0,
+        cohortProgress: 0
+    });
+
+    const submit = await api(`/api/assignments/${analyticsAssignment.id}/submit`, {
+        method: 'POST',
+        session: s4.session,
+        form: makeForm({}, { field: 'file', name: 'analytics.txt', content: 'analytics work' })
+    });
+    assert.equal(submit.status, 200, JSON.stringify(submit.data));
+    trackUpload(submit.data.submission?.file_url);
+
+    const pending = await api(`/api/courses/${analyticsCourse.id}/analytics`, { session: t2.session });
+    assert.equal(pending.status, 200);
+    assert.deepEqual(pending.data, {
+        enrolledStudents: 2,
+        pendingReviews: 1,
+        cohortProgress: 0
+    });
+
+    const grade = await api(`/api/assignments/${analyticsAssignment.id}/grade`, {
+        method: 'POST',
+        session: t2.session,
+        json: { student_id: s4.id, score: 80, feedback: 'Good' }
+    });
+    assert.equal(grade.status, 201, JSON.stringify(grade.data));
+
+    const afterGrade = await api(`/api/courses/${analyticsCourse.id}/analytics`, { session: t2.session });
+    assert.equal(afterGrade.status, 200);
+    assert.deepEqual(afterGrade.data, {
+        enrolledStudents: 2,
+        pendingReviews: 0,
+        cohortProgress: 50
+    });
+
+    const adminAnalytics = await api(`/api/courses/${analyticsCourse.id}/analytics`, { session: adminSession });
+    assert.equal(adminAnalytics.status, 200);
+    assert.deepEqual(adminAnalytics.data, afterGrade.data);
+
+    const ownerStudents = await api(`/api/courses/${analyticsCourse.id}/students`, { session: t2.session });
+    assert.equal(ownerStudents.status, 200);
+    assert.equal(ownerStudents.data.length, afterGrade.data.enrolledStudents);
+
+    const studentAnalytics = await api(`/api/courses/${analyticsCourse.id}/analytics`, { session: s4.session });
+    assert.equal(studentAnalytics.status, 403);
+    const otherTeacherAnalytics = await api(`/api/courses/${analyticsCourse.id}/analytics`, { session: t1.session });
+    assert.equal(otherTeacherAnalytics.status, 403);
+});
+
+test('T3.4: сертифікат генерується з локальних шрифтів без мережі та без завислих заголовків', async () => {
+    const fontsDir = path.join(__dirname, '..', 'assets', 'fonts');
+    const regularFontPath = path.join(fontsDir, 'Roboto-Regular.ttf');
+    const boldFontPath = path.join(fontsDir, 'Roboto-Bold.ttf');
+    assert.equal(fs.existsSync(regularFontPath), true);
+    assert.equal(fs.existsSync(boldFontPath), true);
+    assert.ok(fs.statSync(regularFontPath).size > 10000);
+    assert.ok(fs.statSync(boldFontPath).size > 10000);
+
+    const certUser = await registerUser('cert', 'ITest Cert Student', 'student');
+    const certSession = await loginUser(certUser);
+
+    const certCourseRes = await api('/api/courses', {
+        method: 'POST',
+        session: t1.session,
+        json: { title: `ITest Cert Course ${stamp}`, description: '<p>Certificate course</p>' }
+    });
+    assert.equal(certCourseRes.status, 201, JSON.stringify(certCourseRes.data));
+    const certCourse = certCourseRes.data.course;
+
+    const enroll = await api(`/api/courses/${certCourse.id}/enroll`, { method: 'POST', session: certSession });
+    assert.equal(enroll.status, 201);
+
+    const certAssignmentRes = await api(`/api/courses/${certCourse.id}/assignments`, {
+        method: 'POST',
+        session: t1.session,
+        form: makeForm({ title: 'ITest Cert Assignment', description: 'Work', due_date: '2027-12-31' })
+    });
+    assert.equal(certAssignmentRes.status, 201, JSON.stringify(certAssignmentRes.data));
+    const certAssignment = certAssignmentRes.data.assignment;
+
+    const submit = await api(`/api/assignments/${certAssignment.id}/submit`, {
+        method: 'POST',
+        session: certSession,
+        form: makeForm({}, { field: 'file', name: 'cert.txt', content: 'cert work' })
+    });
+    assert.equal(submit.status, 200, JSON.stringify(submit.data));
+    trackUpload(submit.data.submission?.file_url);
+
+    const grade = await api(`/api/assignments/${certAssignment.id}/grade`, {
+        method: 'POST',
+        session: t1.session,
+        json: { student_id: certUser.id, score: 90, feedback: 'Great' }
+    });
+    assert.equal(grade.status, 201, JSON.stringify(grade.data));
+
+    const certQuizRes = await api(`/api/quizzes/course/${certCourse.id}`, {
+        method: 'POST',
+        session: t1.session,
+        json: {
+            title: 'ITest Cert Quiz',
+            description: '',
+            questions: [{ question_text: '2+2?', options: ['4', '5'], correct_option_index: 0 }]
+        }
+    });
+    assert.equal(certQuizRes.status, 201, JSON.stringify(certQuizRes.data));
+    const certQuiz = await api(`/api/quizzes/${certQuizRes.data.quizId}`, { session: certSession });
+    assert.equal(certQuiz.status, 200);
+    const certQuestion = certQuiz.data.questions[0];
+    const certSubmit = await api(`/api/quizzes/${certQuizRes.data.quizId}/submit`, {
+        method: 'POST',
+        session: certSession,
+        json: { answers: { [certQuestion.id]: certQuestion.options[0].id } }
+    });
+    assert.equal(certSubmit.status, 200, JSON.stringify(certSubmit.data));
+    assert.equal(certSubmit.data.score, 100);
+
+    const fetchCertificate = () => fetch(`${baseUrl}/api/courses/${certCourse.id}/certificate`, {
+        headers: { Cookie: certSession.cookieHeader() },
+        signal: AbortSignal.timeout(20000)
+    });
+
+    const pdfResponse = await fetchCertificate();
+    assert.equal(pdfResponse.status, 200);
+    assert.match(pdfResponse.headers.get('content-type') || '', /^application\/pdf/);
+    const disposition = pdfResponse.headers.get('content-disposition') || '';
+    assert.match(disposition, /^attachment;/);
+    assert.match(disposition, new RegExp(`filename="Certificate_${certCourse.id}\\.pdf"`));
+    assert.match(disposition, /filename\*=UTF-8''Certificate_/);
+    assert.equal(pdfResponse.headers.get('x-content-type-options'), 'nosniff');
+    const pdfBuffer = Buffer.from(await pdfResponse.arrayBuffer());
+    assert.equal(pdfResponse.headers.get('content-length'), String(pdfBuffer.length));
+    assert.ok(pdfBuffer.length > 5000, `PDF size ${pdfBuffer.length}`);
+    assert.equal(pdfBuffer.subarray(0, 5).toString('ascii'), '%PDF-');
+
+    const notEnrolled = await api(`/api/courses/${certCourse.id}/certificate`, { session: s1.session });
+    assert.equal(notEnrolled.status, 403);
+
+    // Імітація помилки читання локального шрифту: JSON 500 без PDF-заголовків
+    const originalReadFile = fs.promises.readFile;
+    fs.promises.readFile = async (filePath, ...args) => {
+        if (String(filePath).includes('Roboto-')) {
+            throw new Error('Simulated font read failure');
+        }
+        return originalReadFile.call(fs.promises, filePath, ...args);
+    };
+    try {
+        const failedResponse = await fetchCertificate();
+        assert.equal(failedResponse.status, 500);
+        assert.match(failedResponse.headers.get('content-type') || '', /^application\/json/);
+        assert.equal(failedResponse.headers.get('content-disposition'), null);
+        const failedBody = await failedResponse.json();
+        assert.equal(failedBody.error, 'Помилка при генерації сертифіката');
+    } finally {
+        fs.promises.readFile = originalReadFile;
+    }
+
+    // Після помилки генерація знову працює
+    const retryResponse = await fetchCertificate();
+    assert.equal(retryResponse.status, 200);
+    assert.match(retryResponse.headers.get('content-type') || '', /^application\/pdf/);
+    const retryBuffer = Buffer.from(await retryResponse.arrayBuffer());
+    assert.equal(retryBuffer.subarray(0, 5).toString('ascii'), '%PDF-');
+});
+
+test('T3.5: редагування та видалення курсів, завдань і тестів із перевіркою прав', async () => {
+    const owner = await registerUser('t35owner', 'ITest T35 Owner', 'teacher');
+    const ownerSession = await loginUser(owner);
+    const outsider = await registerUser('t35other', 'ITest T35 Other', 'teacher');
+    const outsiderSession = await loginUser(outsider);
+    const student = await registerUser('t35student', 'ITest T35 Student', 'student');
+    const studentSession = await loginUser(student);
+
+    // --- Редагування курсу ---
+    const createCourse = await api('/api/courses', {
+        method: 'POST',
+        session: ownerSession,
+        json: { title: `ITest T35 Course ${stamp}`, description: '<p>Початковий опис</p>' }
+    });
+    assert.equal(createCourse.status, 201, JSON.stringify(createCourse.data));
+    const course = createCourse.data.course;
+
+    const noData = await api(`/api/courses/${course.id}`, { method: 'PUT', session: ownerSession, json: {} });
+    assert.equal(noData.status, 400);
+    const emptyTitle = await api(`/api/courses/${course.id}`, { method: 'PUT', session: ownerSession, json: { title: '   ' } });
+    assert.equal(emptyTitle.status, 400);
+    const studentUpdate = await api(`/api/courses/${course.id}`, { method: 'PUT', session: studentSession, json: { title: 'Hack' } });
+    assert.equal(studentUpdate.status, 403);
+    const outsiderUpdate = await api(`/api/courses/${course.id}`, { method: 'PUT', session: outsiderSession, json: { title: 'Hack' } });
+    assert.equal(outsiderUpdate.status, 403);
+    const missingCourseUpdate = await api('/api/courses/999999999', { method: 'PUT', session: ownerSession, json: { title: 'Missing' } });
+    assert.equal(missingCourseUpdate.status, 404);
+
+    const descOnly = await api(`/api/courses/${course.id}`, {
+        method: 'PUT',
+        session: ownerSession,
+        json: { description: '<p>Новий опис</p>' }
+    });
+    assert.equal(descOnly.status, 200, JSON.stringify(descOnly.data));
+    assert.equal(descOnly.data.course.title, course.title);
+    assert.equal(descOnly.data.course.description, '<p>Новий опис</p>');
+
+    const renamedTitle = `ITest T35 Renamed ${stamp}`;
+    const renamed = await api(`/api/courses/${course.id}`, {
+        method: 'PUT',
+        session: ownerSession,
+        json: { title: renamedTitle }
+    });
+    assert.equal(renamed.status, 200, JSON.stringify(renamed.data));
+    assert.equal(renamed.data.course.title, renamedTitle);
+    assert.equal(renamed.data.course.description, '<p>Новий опис</p>');
+
+    const adminUpdate = await api(`/api/courses/${course.id}`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { description: '<p>Admin edit</p>' }
+    });
+    assert.equal(adminUpdate.status, 200, JSON.stringify(adminUpdate.data));
+    assert.equal(adminUpdate.data.course.description, '<p>Admin edit</p>');
+
+    const enroll = await api(`/api/courses/${course.id}/enroll`, { method: 'POST', session: studentSession });
+    assert.equal(enroll.status, 201, JSON.stringify(enroll.data));
+
+    // --- Редагування завдання та файлів ---
+    const createAssignment = await api(`/api/courses/${course.id}/assignments`, {
+        method: 'POST',
+        session: ownerSession,
+        form: makeForm(
+            { title: 'ITest T35 Assignment', description: 'Опис', due_date: '2027-12-31' },
+            { field: 'file', name: 'task-v1.txt', content: 'task v1' }
+        )
+    });
+    assert.equal(createAssignment.status, 201, JSON.stringify(createAssignment.data));
+    const assignment = createAssignment.data.assignment;
+    assert.match(assignment.file_url, /^\/uploads\//);
+    trackUpload(assignment.file_url);
+    const firstFilePath = path.join(UPLOADS_DIR, path.basename(assignment.file_url));
+    assert.equal(fs.existsSync(firstFilePath), true);
+
+    const foreignAssignmentUpdate = await api(`/api/assignments/${assignment.id}`, {
+        method: 'PUT',
+        session: outsiderSession,
+        form: makeForm({ title: 'Hack' })
+    });
+    assert.equal(foreignAssignmentUpdate.status, 403);
+    const studentAssignmentUpdate = await api(`/api/assignments/${assignment.id}`, {
+        method: 'PUT',
+        session: studentSession,
+        form: makeForm({ title: 'Hack' })
+    });
+    assert.equal(studentAssignmentUpdate.status, 403);
+    const emptyAssignmentUpdate = await api(`/api/assignments/${assignment.id}`, {
+        method: 'PUT',
+        session: ownerSession,
+        form: makeForm({})
+    });
+    assert.equal(emptyAssignmentUpdate.status, 400);
+    const badDueDate = await api(`/api/assignments/${assignment.id}`, {
+        method: 'PUT',
+        session: ownerSession,
+        form: makeForm({ due_date: '2027-13-40' })
+    });
+    assert.equal(badDueDate.status, 400);
+
+    const dueNotifBefore = await db.query(
+        "SELECT COUNT(*)::int AS count FROM notifications WHERE user_id = $1 AND type = 'assignment_updated'",
+        [student.id]
+    );
+    const partialAssignmentUpdate = await api(`/api/assignments/${assignment.id}`, {
+        method: 'PUT',
+        session: ownerSession,
+        form: makeForm({ title: 'ITest T35 Assignment Updated', description: 'Новий опис завдання' })
+    });
+    assert.equal(partialAssignmentUpdate.status, 200, JSON.stringify(partialAssignmentUpdate.data));
+    assert.equal(partialAssignmentUpdate.data.assignment.title, 'ITest T35 Assignment Updated');
+    assert.equal(partialAssignmentUpdate.data.assignment.due_date, '2027-12-31');
+    assert.equal(partialAssignmentUpdate.data.assignment.file_url, assignment.file_url);
+    const dueNotifAfterPartial = await db.query(
+        "SELECT COUNT(*)::int AS count FROM notifications WHERE user_id = $1 AND type = 'assignment_updated'",
+        [student.id]
+    );
+    assert.equal(dueNotifAfterPartial.rows[0].count, dueNotifBefore.rows[0].count);
+
+    const replaceUpload = await api(`/api/assignments/${assignment.id}`, {
+        method: 'PUT',
+        session: ownerSession,
+        form: makeForm(
+            { due_date: '2028-01-15' },
+            { field: 'file', name: 'task-v2.txt', content: 'task v2' }
+        )
+    });
+    assert.equal(replaceUpload.status, 200, JSON.stringify(replaceUpload.data));
+    assert.notEqual(replaceUpload.data.assignment.file_url, assignment.file_url);
+    assert.equal(replaceUpload.data.assignment.due_date, '2028-01-15');
+    trackUpload(replaceUpload.data.assignment.file_url);
+    const secondFilePath = path.join(UPLOADS_DIR, path.basename(replaceUpload.data.assignment.file_url));
+    assert.equal(fs.existsSync(firstFilePath), false, 'старий файл завдання має бути видалено');
+    assert.equal(fs.existsSync(secondFilePath), true);
+
+    const dueNotifications = await api('/api/notifications', { session: studentSession });
+    assert.equal(dueNotifications.status, 200);
+    const dueNotice = dueNotifications.data.find(
+        (n) => n.type === 'assignment_updated' && n.message.includes('2028-01-15')
+    );
+    assert.ok(dueNotice, 'студент має отримати сповіщення про зміну дедлайну');
+    assert.equal(dueNotice.link, `/course/${course.id}`);
+
+    const submit = await api(`/api/assignments/${assignment.id}/submit`, {
+        method: 'POST',
+        session: studentSession,
+        form: makeForm({}, { field: 'file', name: 'submission.txt', content: 'student work' })
+    });
+    assert.equal(submit.status, 200, JSON.stringify(submit.data));
+    trackUpload(submit.data.submission.file_url);
+    const submissionFilePath = path.join(UPLOADS_DIR, path.basename(submit.data.submission.file_url));
+    assert.equal(fs.existsSync(submissionFilePath), true);
+
+    const removeFile = await api(`/api/assignments/${assignment.id}`, {
+        method: 'PUT',
+        session: ownerSession,
+        form: makeForm({ remove_file: 'true' })
+    });
+    assert.equal(removeFile.status, 200, JSON.stringify(removeFile.data));
+    assert.equal(removeFile.data.assignment.file_url, null);
+    assert.equal(fs.existsSync(secondFilePath), false, 'файл завдання має бути видалено при remove_file');
+
+    const submissionsRes = await api(`/api/courses/${course.id}/submissions`, { session: ownerSession });
+    assert.equal(submissionsRes.status, 200);
+    const submissionRow = submissionsRes.data.find(
+        (row) => row.assignment_id === assignment.id && row.student_id === student.id
+    );
+    assert.ok(submissionRow);
+    assert.ok(submissionRow.submitted_at);
+    assert.equal(submissionRow.assignment_title, 'ITest T35 Assignment Updated');
+
+    const foreignAssignmentDelete = await api(`/api/assignments/${assignment.id}`, { method: 'DELETE', session: outsiderSession });
+    assert.equal(foreignAssignmentDelete.status, 403);
+    const studentAssignmentDelete = await api(`/api/assignments/${assignment.id}`, { method: 'DELETE', session: studentSession });
+    assert.equal(studentAssignmentDelete.status, 403);
+    const deleteAssignment = await api(`/api/assignments/${assignment.id}`, { method: 'DELETE', session: ownerSession });
+    assert.equal(deleteAssignment.status, 200, JSON.stringify(deleteAssignment.data));
+    assert.equal(fs.existsSync(submissionFilePath), false, 'файл здачі має бути видалено разом із завданням');
+    const assignmentsAfterDelete = await api(`/api/courses/${course.id}/assignments`, { session: ownerSession });
+    assert.equal(assignmentsAfterDelete.data.some((a) => a.id === assignment.id), false);
+    const deleteAssignmentAgain = await api(`/api/assignments/${assignment.id}`, { method: 'DELETE', session: ownerSession });
+    assert.equal(deleteAssignmentAgain.status, 404);
+
+    // --- Тести: правильні відповіді лише власнику/адміну, редагування, 409 після спроб ---
+    const createQuiz = await api(`/api/quizzes/course/${course.id}`, {
+        method: 'POST',
+        session: ownerSession,
+        json: {
+            title: 'ITest T35 Quiz',
+            description: 'Опис тесту',
+            questions: [
+                { question_text: '2+2?', options: ['4', '5', '6'], correct_option_index: 0 },
+                { question_text: '3+3?', options: ['5', '6'], correct_option_index: 1 }
+            ]
+        }
+    });
+    assert.equal(createQuiz.status, 201, JSON.stringify(createQuiz.data));
+    const quizId = createQuiz.data.quizId;
+
+    const ownerQuiz = await api(`/api/quizzes/${quizId}`, { session: ownerSession });
+    assert.equal(ownerQuiz.status, 200, JSON.stringify(ownerQuiz.data));
+    assert.equal(ownerQuiz.data.questions.length, 2);
+    assert.equal(ownerQuiz.data.questions[0].options[0].is_correct, true);
+    assert.equal(ownerQuiz.data.questions[0].options[1].is_correct, false);
+    assert.equal(ownerQuiz.data.questions[0].correct_option_index, 0);
+    assert.equal(ownerQuiz.data.questions[1].correct_option_index, 1);
+    assert.equal(ownerQuiz.data.attempts_count, 0);
+
+    const adminQuiz = await api(`/api/quizzes/${quizId}`, { session: adminSession });
+    assert.equal(adminQuiz.status, 200);
+    assert.equal(adminQuiz.data.questions[0].options[0].is_correct, true);
+
+    const studentQuiz = await api(`/api/quizzes/${quizId}`, { session: studentSession });
+    assert.equal(studentQuiz.status, 200);
+    for (const question of studentQuiz.data.questions) {
+        assert.equal(Object.prototype.hasOwnProperty.call(question, 'correct_option_index'), false);
+        for (const option of question.options) {
+            assert.equal(Object.prototype.hasOwnProperty.call(option, 'is_correct'), false);
+        }
+    }
+
+    const outsiderQuiz = await api(`/api/quizzes/${quizId}`, { session: outsiderSession });
+    assert.equal(outsiderQuiz.status, 403);
+    const outsiderQuizUpdate = await api(`/api/quizzes/${quizId}`, {
+        method: 'PUT',
+        session: outsiderSession,
+        json: { title: 'Hack' }
+    });
+    assert.equal(outsiderQuizUpdate.status, 403);
+
+    const emptyQuizUpdate = await api(`/api/quizzes/${quizId}`, { method: 'PUT', session: ownerSession, json: {} });
+    assert.equal(emptyQuizUpdate.status, 400);
+    const invalidQuizQuestions = await api(`/api/quizzes/${quizId}`, {
+        method: 'PUT',
+        session: ownerSession,
+        json: { title: 'ITest T35 Quiz', description: '', questions: [] }
+    });
+    assert.equal(invalidQuizQuestions.status, 400);
+
+    const updateQuizQuestions = await api(`/api/quizzes/${quizId}`, {
+        method: 'PUT',
+        session: ownerSession,
+        json: {
+            title: 'ITest T35 Quiz Edited',
+            description: 'Новий опис тесту',
+            questions: [{ question_text: 'Столиця України?', options: ['Київ', 'Львів'], correct_option_index: 0 }]
+        }
+    });
+    assert.equal(updateQuizQuestions.status, 200, JSON.stringify(updateQuizQuestions.data));
+    const afterQuestionsUpdate = await api(`/api/quizzes/${quizId}`, { session: ownerSession });
+    assert.equal(afterQuestionsUpdate.data.title, 'ITest T35 Quiz Edited');
+    assert.equal(afterQuestionsUpdate.data.description, 'Новий опис тесту');
+    assert.equal(afterQuestionsUpdate.data.questions.length, 1);
+    assert.equal(afterQuestionsUpdate.data.questions[0].question_text, 'Столиця України?');
+
+    const partialQuizUpdate = await api(`/api/quizzes/${quizId}`, {
+        method: 'PUT',
+        session: ownerSession,
+        json: { title: 'ITest T35 Quiz Final' }
+    });
+    assert.equal(partialQuizUpdate.status, 200, JSON.stringify(partialQuizUpdate.data));
+    assert.equal(partialQuizUpdate.data.quiz.title, 'ITest T35 Quiz Final');
+    assert.equal(partialQuizUpdate.data.quiz.description, 'Новий опис тесту');
+
+    const quizForStudent = await api(`/api/quizzes/${quizId}`, { session: studentSession });
+    const quizQuestion = quizForStudent.data.questions[0];
+    const submitQuiz = await api(`/api/quizzes/${quizId}/submit`, {
+        method: 'POST',
+        session: studentSession,
+        json: { answers: { [quizQuestion.id]: quizQuestion.options[0].id } }
+    });
+    assert.equal(submitQuiz.status, 200, JSON.stringify(submitQuiz.data));
+    assert.equal(submitQuiz.data.score, 100);
+    const submitQuizAgain = await api(`/api/quizzes/${quizId}/submit`, {
+        method: 'POST',
+        session: studentSession,
+        json: { answers: { [quizQuestion.id]: quizQuestion.options[0].id } }
+    });
+    assert.equal(submitQuizAgain.status, 400);
+
+    const lockedQuizUpdate = await api(`/api/quizzes/${quizId}`, {
+        method: 'PUT',
+        session: ownerSession,
+        json: {
+            title: 'ITest T35 Locked',
+            description: 'x',
+            questions: [{ question_text: 'Нове питання', options: ['A', 'B'], correct_option_index: 0 }]
+        }
+    });
+    assert.equal(lockedQuizUpdate.status, 409);
+    assert.equal(
+        lockedQuizUpdate.data.error,
+        'Тест уже містить спроби студентів, тому редагування питань недоступне. Можна змінити лише назву та опис.'
+    );
+
+    const metaUpdateAfterAttempt = await api(`/api/quizzes/${quizId}`, {
+        method: 'PUT',
+        session: ownerSession,
+        json: { title: 'ITest T35 Quiz After Attempt', description: 'Оновлений опис' }
+    });
+    assert.equal(metaUpdateAfterAttempt.status, 200, JSON.stringify(metaUpdateAfterAttempt.data));
+    assert.equal(metaUpdateAfterAttempt.data.quiz.title, 'ITest T35 Quiz After Attempt');
+    const quizAfterAttempt = await api(`/api/quizzes/${quizId}`, { session: ownerSession });
+    assert.equal(quizAfterAttempt.data.questions.length, 1);
+    assert.equal(quizAfterAttempt.data.questions[0].question_text, 'Столиця України?');
+    assert.equal(quizAfterAttempt.data.attempts_count, 1);
+
+    const courseQuizzes = await api(`/api/quizzes/course/${course.id}`, { session: ownerSession });
+    assert.equal(courseQuizzes.status, 200);
+    const listedQuiz = courseQuizzes.data.find((q) => q.id === quizId);
+    assert.ok(listedQuiz);
+    assert.equal(listedQuiz.attempts_count, 1);
+
+    const studentQuizDelete = await api(`/api/quizzes/${quizId}`, { method: 'DELETE', session: studentSession });
+    assert.equal(studentQuizDelete.status, 403);
+    const outsiderQuizDelete = await api(`/api/quizzes/${quizId}`, { method: 'DELETE', session: outsiderSession });
+    assert.equal(outsiderQuizDelete.status, 403);
+    const ownerQuizDelete = await api(`/api/quizzes/${quizId}`, { method: 'DELETE', session: ownerSession });
+    assert.equal(ownerQuizDelete.status, 200, JSON.stringify(ownerQuizDelete.data));
+    const deletedQuiz = await api(`/api/quizzes/${quizId}`, { session: ownerSession });
+    assert.equal(deletedQuiz.status, 404);
+    const quizResultsLeft = await db.query('SELECT COUNT(*)::int AS count FROM quiz_results WHERE quiz_id = $1', [quizId]);
+    assert.equal(quizResultsLeft.rows[0].count, 0);
+
+    // --- Видалення курсу прибирає файли завдань і каскадно контент ---
+    const courseToDeleteRes = await api('/api/courses', {
+        method: 'POST',
+        session: ownerSession,
+        json: { title: `ITest T35 Course To Delete ${stamp}`, description: 'x' }
+    });
+    assert.equal(courseToDeleteRes.status, 201, JSON.stringify(courseToDeleteRes.data));
+    const courseToDelete = courseToDeleteRes.data.course;
+    const fileAssignment = await api(`/api/courses/${courseToDelete.id}/assignments`, {
+        method: 'POST',
+        session: ownerSession,
+        form: makeForm(
+            { title: 'ITest T35 File To Delete', description: 'x' },
+            { field: 'file', name: 'course-delete.txt', content: 'delete me' }
+        )
+    });
+    assert.equal(fileAssignment.status, 201, JSON.stringify(fileAssignment.data));
+    const courseDeleteFileUrl = fileAssignment.data.assignment.file_url;
+    trackUpload(courseDeleteFileUrl);
+    const courseDeleteFilePath = path.join(UPLOADS_DIR, path.basename(courseDeleteFileUrl));
+    assert.equal(fs.existsSync(courseDeleteFilePath), true);
+
+    assert.equal((await api(`/api/courses/${courseToDelete.id}`, { method: 'DELETE', session: studentSession })).status, 403);
+    assert.equal((await api(`/api/courses/${courseToDelete.id}`, { method: 'DELETE', session: outsiderSession })).status, 403);
+    const deleteCourse = await api(`/api/courses/${courseToDelete.id}`, { method: 'DELETE', session: ownerSession });
+    assert.equal(deleteCourse.status, 200, JSON.stringify(deleteCourse.data));
+    assert.equal(fs.existsSync(courseDeleteFilePath), false, 'файл завдання видаленого курсу має бути прибрано');
+    const deletedCourse = await api(`/api/courses/${courseToDelete.id}`, { session: ownerSession });
+    assert.equal(deletedCourse.status, 404);
+    const orphanAssignments = await db.query('SELECT COUNT(*)::int AS count FROM assignments WHERE course_id = $1', [courseToDelete.id]);
+    assert.equal(orphanAssignments.rows[0].count, 0);
+});
+
+test('T3.5: переоцінка з історією, відрахування студента та email-сповіщення', async () => {
+    const teacher = await registerUser('t35grade', 'ITest T35 Grade Teacher', 'teacher');
+    const teacherSession = await loginUser(teacher);
+    const otherTeacher = await registerUser('t35gradeother', 'ITest T35 Grade Other', 'teacher');
+    const otherTeacherSession = await loginUser(otherTeacher);
+    const student = await registerUser('t35gradestudent', 'ITest T35 Grade Student', 'student');
+    const studentSession = await loginUser(student);
+    const ungradedStudent = await registerUser('t35ungraded', 'ITest T35 Ungraded', 'student');
+
+    const courseRes = await api('/api/courses', {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: `ITest T35 Grade Course ${stamp}`, description: '' }
+    });
+    assert.equal(courseRes.status, 201, JSON.stringify(courseRes.data));
+    const course = courseRes.data.course;
+    const enroll = await api(`/api/courses/${course.id}/enroll`, { method: 'POST', session: studentSession });
+    assert.equal(enroll.status, 201, JSON.stringify(enroll.data));
+
+    const assignmentRes = await api(`/api/courses/${course.id}/assignments`, {
+        method: 'POST',
+        session: teacherSession,
+        form: makeForm({ title: 'ITest T35 Graded', description: 'x', due_date: '2027-12-31' })
+    });
+    assert.equal(assignmentRes.status, 201, JSON.stringify(assignmentRes.data));
+    const assignment = assignmentRes.data.assignment;
+
+    const submit = await api(`/api/assignments/${assignment.id}/submit`, {
+        method: 'POST',
+        session: studentSession,
+        form: makeForm({}, { field: 'file', name: 'graded.txt', content: 'graded work' })
+    });
+    assert.equal(submit.status, 200, JSON.stringify(submit.data));
+    trackUpload(submit.data.submission.file_url);
+    const submissionFilePath = path.join(UPLOADS_DIR, path.basename(submit.data.submission.file_url));
+
+    const sent = [];
+    mailer.setTransportForTesting({
+        sendMail: async (message) => {
+            sent.push(message);
+            return { messageId: `grade-${sent.length}` };
+        }
+    });
+    try {
+        const firstGrade = await api(`/api/assignments/${assignment.id}/grade`, {
+            method: 'POST',
+            session: teacherSession,
+            json: { student_id: student.id, score: 80, feedback: 'Добре' }
+        });
+        assert.equal(firstGrade.status, 201, JSON.stringify(firstGrade.data));
+        assert.equal(firstGrade.data.grade.score, 80);
+        const gradeEmail = sent.find((m) => m.to === student.email && m.subject.includes('Оцінка за завдання'));
+        assert.ok(gradeEmail, 'лист про оцінку має бути надіслано');
+        assert.match(gradeEmail.text, /80\/100/);
+        assert.match(gradeEmail.text, new RegExp(`/course/${course.id}`));
+
+        // Контракт T2.3/D7: повторний POST оцінки -> 400
+        const duplicateGrade = await api(`/api/assignments/${assignment.id}/grade`, {
+            method: 'POST',
+            session: teacherSession,
+            json: { student_id: student.id, score: 70, feedback: 'Дубль' }
+        });
+        assert.equal(duplicateGrade.status, 400);
+
+        const putNoGrade = await api(`/api/assignments/${assignment.id}/grade`, {
+            method: 'PUT',
+            session: teacherSession,
+            json: { student_id: ungradedStudent.id, score: 90 }
+        });
+        assert.equal(putNoGrade.status, 404);
+        const badScore = await api(`/api/assignments/${assignment.id}/grade`, {
+            method: 'PUT',
+            session: teacherSession,
+            json: { student_id: student.id, score: 101 }
+        });
+        assert.equal(badScore.status, 400);
+        const otherPut = await api(`/api/assignments/${assignment.id}/grade`, {
+            method: 'PUT',
+            session: otherTeacherSession,
+            json: { student_id: student.id, score: 90 }
+        });
+        assert.equal(otherPut.status, 403);
+        const studentPut = await api(`/api/assignments/${assignment.id}/grade`, {
+            method: 'PUT',
+            session: studentSession,
+            json: { student_id: student.id, score: 100 }
+        });
+        assert.equal(studentPut.status, 403);
+
+        const regrade = await api(`/api/assignments/${assignment.id}/grade`, {
+            method: 'PUT',
+            session: teacherSession,
+            json: { student_id: student.id, score: 95, feedback: 'Відмінно' }
+        });
+        assert.equal(regrade.status, 200, JSON.stringify(regrade.data));
+        assert.equal(regrade.data.grade.score, 95);
+        assert.equal(regrade.data.grade.feedback, 'Відмінно');
+        const regradeEmail = sent.find((m) => m.to === student.email && m.subject.includes('Оцінку оновлено'));
+        assert.ok(regradeEmail, 'лист про оновлення оцінки має бути надіслано');
+        assert.match(regradeEmail.text, /80 → 95\/100/);
+
+        const secondRegrade = await api(`/api/assignments/${assignment.id}/grade`, {
+            method: 'PUT',
+            session: teacherSession,
+            json: { student_id: student.id, score: 85, feedback: 'Доопрацьовано' }
+        });
+        assert.equal(secondRegrade.status, 200, JSON.stringify(secondRegrade.data));
+
+        const history = await api(`/api/assignments/${assignment.id}/grade-history`, { session: teacherSession });
+        assert.equal(history.status, 200, JSON.stringify(history.data));
+        assert.equal(history.data.length, 2);
+        assert.equal(history.data[0].new_score, 85);
+        assert.equal(history.data[0].old_score, 95);
+        assert.equal(history.data[0].new_feedback, 'Доопрацьовано');
+        assert.equal(history.data[0].old_feedback, 'Відмінно');
+        assert.equal(history.data[0].student_name, student.name);
+        assert.equal(history.data[0].changed_by_name, teacher.name);
+        assert.equal(history.data[1].new_score, 95);
+        assert.equal(history.data[1].old_score, 80);
+        assert.ok(history.data[0].changed_at);
+
+        const otherHistory = await api(`/api/assignments/${assignment.id}/grade-history`, { session: otherTeacherSession });
+        assert.equal(otherHistory.status, 403);
+        const studentHistory = await api(`/api/assignments/${assignment.id}/grade-history`, { session: studentSession });
+        assert.equal(studentHistory.status, 403);
+
+        const myGrades = await api('/api/users/my-grades', { session: studentSession });
+        assert.equal(myGrades.status, 200);
+        const gradedRow = myGrades.data.find((row) => row.type === 'assignment' && row.item_title === 'ITest T35 Graded');
+        assert.ok(gradedRow);
+        assert.equal(gradedRow.score, 85);
+        assert.equal(gradedRow.feedback, 'Доопрацьовано');
+
+        const dueUpdate = await api(`/api/assignments/${assignment.id}`, {
+            method: 'PUT',
+            session: teacherSession,
+            form: makeForm({ due_date: '2028-02-20' })
+        });
+        assert.equal(dueUpdate.status, 200, JSON.stringify(dueUpdate.data));
+        const dueEmail = sent.find((m) => m.to === student.email && m.subject.includes('Змінено дедлайн'));
+        assert.ok(dueEmail, 'лист про зміну дедлайну має бути надіслано');
+        assert.match(dueEmail.text, /2028-02-20/);
+
+        const otherRevoke = await api(`/api/courses/${course.id}/students/${student.id}`, {
+            method: 'DELETE',
+            session: otherTeacherSession
+        });
+        assert.equal(otherRevoke.status, 403);
+        const studentRevoke = await api(`/api/courses/${course.id}/students/${student.id}`, {
+            method: 'DELETE',
+            session: studentSession
+        });
+        assert.equal(studentRevoke.status, 403);
+        const revoke = await api(`/api/courses/${course.id}/students/${student.id}`, {
+            method: 'DELETE',
+            session: teacherSession
+        });
+        assert.equal(revoke.status, 200, JSON.stringify(revoke.data));
+        assert.equal(revoke.data.message, 'Студента відраховано з курсу.');
+        assert.deepEqual(revoke.data.revoked_certificates, []);
+        assert.equal(fs.existsSync(submissionFilePath), false, 'файл здачі має бути видалено при відрахуванні');
+
+        const enrollmentRows = await db.query(
+            'SELECT 1 FROM enrollments WHERE student_id = $1 AND course_id = $2',
+            [student.id, course.id]
+        );
+        assert.equal(enrollmentRows.rows.length, 0);
+        const submissionRows = await db.query(
+            'SELECT 1 FROM submissions WHERE student_id = $1 AND assignment_id = $2',
+            [student.id, assignment.id]
+        );
+        assert.equal(submissionRows.rows.length, 0);
+        const gradeRows = await db.query(
+            'SELECT 1 FROM grades WHERE student_id = $1 AND assignment_id = $2',
+            [student.id, assignment.id]
+        );
+        assert.equal(gradeRows.rows.length, 0);
+        const historyRows = await db.query('SELECT COUNT(*)::int AS count FROM grade_history WHERE assignment_id = $1', [assignment.id]);
+        assert.equal(historyRows.rows[0].count, 0);
+
+        const revokeEmail = sent.find((m) => m.to === student.email && m.subject.includes('Відрахування з курсу'));
+        assert.ok(revokeEmail, 'лист про відрахування має бути надіслано');
+        const revokeNotice = await db.query(
+            "SELECT * FROM notifications WHERE user_id = $1 AND type = 'enrollment' ORDER BY id DESC LIMIT 1",
+            [student.id]
+        );
+        assert.equal(revokeNotice.rows.length, 1);
+        assert.match(revokeNotice.rows[0].message, /відраховано/i);
+
+        const revokeAgain = await api(`/api/courses/${course.id}/students/${student.id}`, {
+            method: 'DELETE',
+            session: teacherSession
+        });
+        assert.equal(revokeAgain.status, 404);
+        const submitAfterRevoke = await api(`/api/assignments/${assignment.id}/submit`, {
+            method: 'POST',
+            session: studentSession,
+            form: makeForm({}, { field: 'file', name: 'again.txt', content: 'x' })
+        });
+        assert.equal(submitAfterRevoke.status, 403);
+    } finally {
+        mailer.setTransportForTesting(null);
+    }
+});
+
+test('T3.5: підтвердження email, скидання пароля і SMTP-доставка листів', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const originalSmtpHost = process.env.SMTP_HOST;
+    process.env.NODE_ENV = 'test';
+    delete process.env.SMTP_HOST;
+    mailer.setTransportForTesting(null);
+
+    try {
+        const weakShort = await api('/api/auth/register', {
+            method: 'POST',
+            json: { name: 'ITest Weak Short', email: makeEmail('weakshort'), password: 'a1', role: 'student' }
+        });
+        assert.equal(weakShort.status, 400);
+        const weakNoDigit = await api('/api/auth/register', {
+            method: 'POST',
+            json: { name: 'ITest Weak NoDigit', email: makeEmail('weaknodigit'), password: 'abcdef', role: 'student' }
+        });
+        assert.equal(weakNoDigit.status, 400);
+
+        // Реєстрація: email не підтверджено, dev-посилання замість листа
+        const email = makeEmail('verify');
+        const registerRes = await api('/api/auth/register', {
+            method: 'POST',
+            json: { name: 'ITest Verify Flow', email, password: PASSWORD, role: 'student' }
+        });
+        assert.equal(registerRes.status, 201, JSON.stringify(registerRes.data));
+        assert.equal(registerRes.data.user.email_verified, false);
+        assert.equal(registerRes.data.email_verification.sent, false);
+        assert.match(registerRes.data.email_verification.dev_token, /^[a-f0-9]{64}$/);
+        assert.ok(registerRes.data.email_verification.dev_url.includes('/verify-email?token='));
+        const userId = registerRes.data.user.id;
+        const session = await loginUser({ email, password: PASSWORD });
+
+        const tokenRows = await db.query(
+            "SELECT token_hash FROM user_tokens WHERE user_id = $1 AND purpose = 'email_verification' AND used_at IS NULL",
+            [userId]
+        );
+        assert.equal(tokenRows.rows.length, 1);
+        assert.match(tokenRows.rows[0].token_hash, /^[a-f0-9]{64}$/);
+        assert.notEqual(tokenRows.rows[0].token_hash, registerRes.data.email_verification.dev_token);
+
+        const badVerify = await api('/api/auth/verify-email', { method: 'POST', json: { token: 'not-a-token' } });
+        assert.equal(badVerify.status, 400);
+        const missingVerify = await api('/api/auth/verify-email', { method: 'POST', json: {} });
+        assert.equal(missingVerify.status, 400);
+        const unauthResend = await api('/api/auth/resend-verification', { method: 'POST' });
+        assert.equal(unauthResend.status, 401);
+
+        const resend = await api('/api/auth/resend-verification', { method: 'POST', session });
+        assert.equal(resend.status, 200, JSON.stringify(resend.data));
+        assert.equal(resend.data.sent, false);
+        assert.match(resend.data.dev_verify_token, /^[a-f0-9]{64}$/);
+        assert.notEqual(resend.data.dev_verify_token, registerRes.data.email_verification.dev_token);
+        const staleVerify = await api('/api/auth/verify-email', {
+            method: 'POST',
+            json: { token: registerRes.data.email_verification.dev_token }
+        });
+        assert.equal(staleVerify.status, 400);
+
+        const verify = await api('/api/auth/verify-email', { method: 'POST', json: { token: resend.data.dev_verify_token } });
+        assert.equal(verify.status, 200, JSON.stringify(verify.data));
+        const verifyAgain = await api('/api/auth/verify-email', { method: 'POST', json: { token: resend.data.dev_verify_token } });
+        assert.equal(verifyAgain.status, 400);
+        const profileVerified = await api('/api/users/profile', { session });
+        assert.equal(profileVerified.data.email_verified, true);
+        const resendWhenVerified = await api('/api/auth/resend-verification', { method: 'POST', session });
+        assert.equal(resendWhenVerified.status, 400);
+
+        // Зміна email: одразу працює новий email (сумісність T2.5/P2), статус знову false
+        const newEmail = makeEmail('verify.changed');
+        const profileUpdate = await api('/api/users/profile', {
+            method: 'PUT',
+            session,
+            json: { email: newEmail }
+        });
+        assert.equal(profileUpdate.status, 200, JSON.stringify(profileUpdate.data));
+        assert.equal(profileUpdate.data.user.email, newEmail);
+        assert.equal(profileUpdate.data.user.email_verified, false);
+        assert.equal(profileUpdate.data.email_verification.sent, false);
+        assert.match(profileUpdate.data.email_verification.dev_token, /^[a-f0-9]{64}$/);
+
+        const loginNew = await api('/api/auth/login', { method: 'POST', json: { email: newEmail, password: PASSWORD } });
+        assert.equal(loginNew.status, 200);
+        const loginOld = await api('/api/auth/login', { method: 'POST', json: { email, password: PASSWORD } });
+        assert.equal(loginOld.status, 401);
+
+        const newerEmail = makeEmail('verify.changed2');
+        const profileChange2 = await api('/api/users/profile', {
+            method: 'PUT',
+            session,
+            json: { email: newerEmail }
+        });
+        assert.equal(profileChange2.status, 200, JSON.stringify(profileChange2.data));
+        const outdatedVerify = await api('/api/auth/verify-email', {
+            method: 'POST',
+            json: { token: profileUpdate.data.email_verification.dev_token }
+        });
+        assert.equal(outdatedVerify.status, 400);
+        const verifyNewer = await api('/api/auth/verify-email', {
+            method: 'POST',
+            json: { token: profileChange2.data.email_verification.dev_token }
+        });
+        assert.equal(verifyNewer.status, 200, JSON.stringify(verifyNewer.data));
+
+        const renameOnly = await api('/api/users/profile', {
+            method: 'PUT',
+            session,
+            json: { name: 'ITest Verify Renamed' }
+        });
+        assert.equal(renameOnly.status, 200);
+        assert.equal(renameOnly.data.user.email_verified, true);
+        assert.equal(Object.prototype.hasOwnProperty.call(renameOnly.data, 'email_verification'), false);
+
+        // Забутий пароль: однакова generic-відповідь для наявного й відсутнього email
+        const unknownForgot = await api('/api/auth/forgot-password', {
+            method: 'POST',
+            json: { email: makeEmail('nouser') }
+        });
+        assert.equal(unknownForgot.status, 200);
+        assert.ok(unknownForgot.data.message);
+        assert.equal(Object.prototype.hasOwnProperty.call(unknownForgot.data, 'dev_reset_token'), false);
+        const forgotBadEmail = await api('/api/auth/forgot-password', { method: 'POST', json: { email: 'not-an-email' } });
+        assert.equal(forgotBadEmail.status, 400);
+
+        const forgot = await api('/api/auth/forgot-password', { method: 'POST', json: { email: newerEmail } });
+        assert.equal(forgot.status, 200, JSON.stringify(forgot.data));
+        assert.equal(forgot.data.message, unknownForgot.data.message);
+        assert.match(forgot.data.dev_reset_token, /^[a-f0-9]{64}$/);
+        assert.ok(forgot.data.dev_reset_url.includes('/reset-password?token='));
+
+        const resetNoToken = await api('/api/auth/reset-password', { method: 'POST', json: { newPassword: 'NewPass123' } });
+        assert.equal(resetNoToken.status, 400);
+        const resetWeak = await api('/api/auth/reset-password', {
+            method: 'POST',
+            json: { token: forgot.data.dev_reset_token, newPassword: 'abcdef' }
+        });
+        assert.equal(resetWeak.status, 400);
+        const resetBadToken = await api('/api/auth/reset-password', {
+            method: 'POST',
+            json: { token: 'f'.repeat(64), newPassword: 'NewPass123' }
+        });
+        assert.equal(resetBadToken.status, 400);
+        const newPassword = 'NewPass456!';
+        const reset = await api('/api/auth/reset-password', {
+            method: 'POST',
+            json: { token: forgot.data.dev_reset_token, newPassword }
+        });
+        assert.equal(reset.status, 200, JSON.stringify(reset.data));
+        const resetAgain = await api('/api/auth/reset-password', {
+            method: 'POST',
+            json: { token: forgot.data.dev_reset_token, newPassword: 'Another789' }
+        });
+        assert.equal(resetAgain.status, 400);
+        const loginOldPass = await api('/api/auth/login', { method: 'POST', json: { email: newerEmail, password: PASSWORD } });
+        assert.equal(loginOldPass.status, 401);
+        const loginNewPass = await api('/api/auth/login', { method: 'POST', json: { email: newerEmail, password: newPassword } });
+        assert.equal(loginNewPass.status, 200);
+
+        const forgot1 = await api('/api/auth/forgot-password', { method: 'POST', json: { email: newerEmail } });
+        const forgot2 = await api('/api/auth/forgot-password', { method: 'POST', json: { email: newerEmail } });
+        assert.equal(forgot2.status, 200);
+        assert.notEqual(forgot1.data.dev_reset_token, forgot2.data.dev_reset_token);
+        const oldResetToken = await api('/api/auth/reset-password', {
+            method: 'POST',
+            json: { token: forgot1.data.dev_reset_token, newPassword: 'Other789!' }
+        });
+        assert.equal(oldResetToken.status, 400);
+
+        const weakChange = await api('/api/users/password', {
+            method: 'PUT',
+            session,
+            json: { currentPassword: newPassword, newPassword: 'abcdef' }
+        });
+        assert.equal(weakChange.status, 400);
+        assert.match(weakChange.data.error, /цифр/);
+        const validChange = await api('/api/users/password', {
+            method: 'PUT',
+            session,
+            json: { currentPassword: newPassword, newPassword: 'Changed789!' }
+        });
+        assert.equal(validChange.status, 200, JSON.stringify(validChange.data));
+
+        // Налаштований SMTP (тестовий транспорт): dev-токенів немає, листи містять робочі посилання
+        const sent = [];
+        mailer.setTransportForTesting({
+            sendMail: async (message) => {
+                sent.push(message);
+                return { messageId: `auth-${sent.length}` };
+            }
+        });
+
+        const smtpEmail = makeEmail('smtpflow');
+        const smtpRegister = await api('/api/auth/register', {
+            method: 'POST',
+            json: { name: 'ITest SMTP Flow', email: smtpEmail, password: PASSWORD, role: 'student' }
+        });
+        assert.equal(smtpRegister.status, 201, JSON.stringify(smtpRegister.data));
+        assert.equal(smtpRegister.data.email_verification.sent, true);
+        assert.equal(Object.prototype.hasOwnProperty.call(smtpRegister.data.email_verification, 'dev_token'), false);
+        assert.equal(Object.prototype.hasOwnProperty.call(smtpRegister.data.email_verification, 'dev_url'), false);
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].to, smtpEmail);
+        assert.match(sent[0].subject, /Підтвердження email/);
+        const verifyTokenMatch = sent[0].text.match(/\/verify-email\?token=([a-f0-9]{64})/);
+        assert.ok(verifyTokenMatch, 'лист має містити посилання підтвердження');
+        const smtpVerify = await api('/api/auth/verify-email', { method: 'POST', json: { token: verifyTokenMatch[1] } });
+        assert.equal(smtpVerify.status, 200, JSON.stringify(smtpVerify.data));
+
+        const smtpForgot = await api('/api/auth/forgot-password', { method: 'POST', json: { email: smtpEmail } });
+        assert.equal(smtpForgot.status, 200, JSON.stringify(smtpForgot.data));
+        assert.equal(Object.prototype.hasOwnProperty.call(smtpForgot.data, 'dev_reset_token'), false);
+        assert.equal(sent.length, 2);
+        assert.match(sent[1].subject, /Скидання пароля/);
+        const resetTokenMatch = sent[1].text.match(/\/reset-password\?token=([a-f0-9]{64})/);
+        assert.ok(resetTokenMatch, 'лист має містити посилання скидання пароля');
+        const smtpReset = await api('/api/auth/reset-password', {
+            method: 'POST',
+            json: { token: resetTokenMatch[1], newPassword: 'SmtpPass789!' }
+        });
+        assert.equal(smtpReset.status, 200, JSON.stringify(smtpReset.data));
+        const smtpLogin = await api('/api/auth/login', { method: 'POST', json: { email: smtpEmail, password: 'SmtpPass789!' } });
+        assert.equal(smtpLogin.status, 200);
+
+        // Помилка транспорту не валить реєстрацію
+        mailer.setTransportForTesting({
+            sendMail: async () => {
+                throw new Error('SMTP down');
+            }
+        });
+        const downEmail = makeEmail('smtpdown');
+        const downRegister = await api('/api/auth/register', {
+            method: 'POST',
+            json: { name: 'ITest SMTP Down', email: downEmail, password: PASSWORD, role: 'student' }
+        });
+        assert.equal(downRegister.status, 201, JSON.stringify(downRegister.data));
+        assert.equal(downRegister.data.email_verification.sent, false);
+        assert.equal(Object.prototype.hasOwnProperty.call(downRegister.data.email_verification, 'dev_token'), false);
+        const downUser = await db.query('SELECT id FROM users WHERE email = $1', [downEmail]);
+        assert.equal(downUser.rows.length, 1);
+    } finally {
+        mailer.setTransportForTesting(null);
+        if (originalSmtpHost === undefined) {
+            delete process.env.SMTP_HOST;
+        } else {
+            process.env.SMTP_HOST = originalSmtpHost;
+        }
+        process.env.NODE_ENV = originalNodeEnv;
+    }
+});
+
+test('T3.5: публічний каталог і реєстр сертифікатів (перевірка, анулювання, перевипуск)', async () => {
+    const teacher = await registerUser('t35certteacher', 'ITest T35 Cert Teacher', 'teacher');
+    const teacherSession = await loginUser(teacher);
+    const otherTeacher = await registerUser('t35certother', 'ITest T35 Cert Other', 'teacher');
+    const otherTeacherSession = await loginUser(otherTeacher);
+    const student = await registerUser('t35certstudent', 'ITest T35 Cert Student', 'student');
+    const studentSession = await loginUser(student);
+    const incompleteStudent = await registerUser('t35certincomplete', 'ITest T35 Cert Incomplete', 'student');
+    const incompleteSession = await loginUser(incompleteStudent);
+
+    const courseRes = await api('/api/courses', {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: `ITest T35 Cert Course ${stamp}`, description: '<p>Публічний опис курсу</p>' }
+    });
+    assert.equal(courseRes.status, 201, JSON.stringify(courseRes.data));
+    const course = courseRes.data.course;
+
+    const assignmentRes = await api(`/api/courses/${course.id}/assignments`, {
+        method: 'POST',
+        session: teacherSession,
+        form: makeForm({ title: 'ITest T35 Cert Work', description: 'x', due_date: '2027-12-31' })
+    });
+    assert.equal(assignmentRes.status, 201, JSON.stringify(assignmentRes.data));
+    const assignment = assignmentRes.data.assignment;
+
+    const quizRes = await api(`/api/quizzes/course/${course.id}`, {
+        method: 'POST',
+        session: teacherSession,
+        json: {
+            title: 'ITest T35 Cert Quiz',
+            description: '',
+            questions: [{ question_text: '1+1?', options: ['2', '3'], correct_option_index: 0 }]
+        }
+    });
+    assert.equal(quizRes.status, 201, JSON.stringify(quizRes.data));
+    const quizId = quizRes.data.quizId;
+
+    for (const [session, label] of [[studentSession, 'student'], [incompleteSession, 'incomplete']]) {
+        const enroll = await api(`/api/courses/${course.id}/enroll`, { method: 'POST', session });
+        assert.equal(enroll.status, 201, `enroll ${label}: ${JSON.stringify(enroll.data)}`);
+    }
+
+    // Публічний каталог без авторизації
+    const catalog = await api('/api/public/courses');
+    assert.equal(catalog.status, 200);
+    assert.ok(Array.isArray(catalog.data));
+    const catalogItem = catalog.data.find((c) => c.id === course.id);
+    assert.ok(catalogItem, 'створений курс має бути в публічному каталозі');
+    assert.equal(catalogItem.title, course.title);
+    assert.equal(catalogItem.description, '<p>Публічний опис курсу</p>');
+    assert.equal(catalogItem.teacher_name, teacher.name);
+    assert.equal(catalogItem.assignments_count, 1);
+    assert.equal(catalogItem.quizzes_count, 1);
+    assert.equal(catalogItem.students_count, 2);
+    assert.ok(catalogItem.created_at);
+    assert.equal(Object.prototype.hasOwnProperty.call(catalogItem, 'teacher_id'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(catalogItem, 'email'), false);
+
+    const publicCourse = await api(`/api/public/courses/${course.id}`);
+    assert.equal(publicCourse.status, 200);
+    assert.equal(publicCourse.data.id, course.id);
+    assert.equal(publicCourse.data.teacher_name, teacher.name);
+    assert.equal(publicCourse.data.students_count, 2);
+    assert.equal((await api('/api/public/courses/999999999')).status, 404);
+    assert.equal((await api('/api/public/courses/not-an-id')).status, 404);
+
+    // Сертифікат недоступний до завершення курсу
+    assert.equal((await api(`/api/courses/${course.id}/certificate`, { session: studentSession })).status, 403);
+    assert.equal((await api('/api/public/certificates/EP-2026-ABCDEF12')).status, 404);
+    assert.equal((await api('/api/public/certificates/bad')).status, 404);
+
+    // Завершуємо курс основним студентом
+    const submit = await api(`/api/assignments/${assignment.id}/submit`, {
+        method: 'POST',
+        session: studentSession,
+        form: makeForm({}, { field: 'file', name: 'cert-work.txt', content: 'work' })
+    });
+    assert.equal(submit.status, 200, JSON.stringify(submit.data));
+    trackUpload(submit.data.submission.file_url);
+    const grade = await api(`/api/assignments/${assignment.id}/grade`, {
+        method: 'POST',
+        session: teacherSession,
+        json: { student_id: student.id, score: 92, feedback: 'Ok' }
+    });
+    assert.equal(grade.status, 201, JSON.stringify(grade.data));
+    const quizForStudent = await api(`/api/quizzes/${quizId}`, { session: studentSession });
+    const quizQuestion = quizForStudent.data.questions[0];
+    const submitQuiz = await api(`/api/quizzes/${quizId}/submit`, {
+        method: 'POST',
+        session: studentSession,
+        json: { answers: { [quizQuestion.id]: quizQuestion.options[0].id } }
+    });
+    assert.equal(submitQuiz.status, 200, JSON.stringify(submitQuiz.data));
+
+    assert.equal((await api(`/api/courses/${course.id}/certificate`, { session: incompleteSession })).status, 403);
+    assert.equal((await api(`/api/courses/${course.id}/certificate`, { session: teacherSession })).status, 403);
+    assert.equal((await api(`/api/courses/${course.id}/certificate`, { session: s1.session })).status, 403);
+
+    const fetchCertificatePdf = () => fetch(`${baseUrl}/api/courses/${course.id}/certificate`, {
+        headers: { Cookie: studentSession.cookieHeader() },
+        signal: AbortSignal.timeout(20000)
+    });
+
+    const pdf1 = await fetchCertificatePdf();
+    assert.equal(pdf1.status, 200);
+    assert.match(pdf1.headers.get('content-type') || '', /^application\/pdf/);
+    const pdf1Buffer = Buffer.from(await pdf1.arrayBuffer());
+    assert.equal(pdf1Buffer.subarray(0, 5).toString('ascii'), '%PDF-');
+
+    const registry1 = await api(`/api/courses/${course.id}/certificates`, { session: teacherSession });
+    assert.equal(registry1.status, 200, JSON.stringify(registry1.data));
+    assert.equal(registry1.data.length, 1);
+    const cert = registry1.data[0];
+    assert.match(cert.certificate_code, /^EP-\d{4}-[A-F0-9]{8}$/);
+    assert.equal(cert.student_id, student.id);
+    assert.equal(cert.student_email, student.email);
+    assert.equal(cert.student_name, student.name);
+    assert.equal(cert.course_title, course.title);
+    assert.equal(cert.status, 'active');
+    assert.equal(cert.revoked_at, null);
+    assert.equal(cert.revoked_by, null);
+    assert.equal(cert.reissued_from_id, null);
+
+    // Повторний запит PDF використовує той самий активний сертифікат
+    const pdf2 = await fetchCertificatePdf();
+    assert.equal(pdf2.status, 200);
+    await pdf2.arrayBuffer();
+    const registryStillOne = await api(`/api/courses/${course.id}/certificates`, { session: teacherSession });
+    assert.equal(registryStillOne.data.length, 1);
+    assert.equal(registryStillOne.data[0].certificate_code, cert.certificate_code);
+
+    assert.equal((await api(`/api/courses/${course.id}/certificates`, { session: studentSession })).status, 403);
+    assert.equal((await api(`/api/courses/${course.id}/certificates`, { session: otherTeacherSession })).status, 403);
+
+    const myCerts = await api('/api/users/my-certificates', { session: studentSession });
+    assert.equal(myCerts.status, 200);
+    assert.equal(myCerts.data.length, 1);
+    assert.equal(myCerts.data[0].certificate_code, cert.certificate_code);
+    assert.equal(myCerts.data[0].course_id, course.id);
+    assert.equal(myCerts.data[0].course_title, course.title);
+    assert.equal(myCerts.data[0].student_name, student.name);
+    assert.equal(myCerts.data[0].status, 'active');
+    assert.equal(myCerts.data[0].revoked_at, null);
+
+    // Публічна перевірка сертифіката
+    const publicVerify = await api(`/api/public/certificates/${cert.certificate_code}`);
+    assert.equal(publicVerify.status, 200);
+    assert.equal(publicVerify.data.valid, true);
+    assert.deepEqual(
+        Object.keys(publicVerify.data.certificate).sort(),
+        ['code', 'course_title', 'issued_at', 'revoked_at', 'status', 'student_name']
+    );
+    assert.equal(publicVerify.data.certificate.code, cert.certificate_code);
+    assert.equal(publicVerify.data.certificate.student_name, student.name);
+    assert.equal(publicVerify.data.certificate.course_title, course.title);
+    assert.equal(publicVerify.data.certificate.status, 'active');
+    const publicVerifyLower = await api(`/api/public/certificates/${cert.certificate_code.toLowerCase()}`);
+    assert.equal(publicVerifyLower.status, 200);
+    assert.equal(publicVerifyLower.data.valid, true);
+
+    // Анулювання сертифіката
+    assert.equal((await api(`/api/courses/${course.id}/certificates/${cert.id}/revoke`, { method: 'POST', session: studentSession })).status, 403);
+    assert.equal((await api(`/api/courses/${course.id}/certificates/${cert.id}/revoke`, { method: 'POST', session: otherTeacherSession })).status, 403);
+    assert.equal((await api(`/api/courses/${course.id}/certificates/999999999/revoke`, { method: 'POST', session: teacherSession })).status, 404);
+    const revoke = await api(`/api/courses/${course.id}/certificates/${cert.id}/revoke`, {
+        method: 'POST',
+        session: teacherSession
+    });
+    assert.equal(revoke.status, 200, JSON.stringify(revoke.data));
+    assert.equal(revoke.data.certificate.status, 'revoked');
+    assert.equal(revoke.data.certificate.revoked_by, teacher.id);
+    assert.ok(revoke.data.certificate.revoked_at);
+    const revokeAgain = await api(`/api/courses/${course.id}/certificates/${cert.id}/revoke`, {
+        method: 'POST',
+        session: teacherSession
+    });
+    assert.equal(revokeAgain.status, 400);
+
+    const publicVerifyRevoked = await api(`/api/public/certificates/${cert.certificate_code}`);
+    assert.equal(publicVerifyRevoked.status, 200);
+    assert.equal(publicVerifyRevoked.data.valid, false);
+    assert.equal(publicVerifyRevoked.data.certificate.status, 'revoked');
+    assert.ok(publicVerifyRevoked.data.certificate.revoked_at);
+
+    const revokedPdf = await fetchCertificatePdf();
+    assert.equal(revokedPdf.status, 403);
+    const revokedPdfData = await revokedPdf.json();
+    assert.match(revokedPdfData.error, /анульовано/i);
+
+    const myCertsAfterRevoke = await api('/api/users/my-certificates', { session: studentSession });
+    assert.equal(myCertsAfterRevoke.data.find((c) => c.certificate_code === cert.certificate_code).status, 'revoked');
+    const registryAfterRevoke = await api(`/api/courses/${course.id}/certificates`, { session: teacherSession });
+    assert.equal(registryAfterRevoke.data[0].revoked_by, teacher.id);
+
+    // Перевипуск сертифіката
+    assert.equal((await api(`/api/courses/${course.id}/certificates/${cert.id}/reissue`, { method: 'POST', session: studentSession })).status, 403);
+    assert.equal((await api(`/api/courses/${course.id}/certificates/${cert.id}/reissue`, { method: 'POST', session: otherTeacherSession })).status, 403);
+    assert.equal((await api(`/api/courses/${course.id}/certificates/999999999/reissue`, { method: 'POST', session: teacherSession })).status, 404);
+
+    const reissue = await api(`/api/courses/${course.id}/certificates/${cert.id}/reissue`, {
+        method: 'POST',
+        session: teacherSession
+    });
+    assert.equal(reissue.status, 201, JSON.stringify(reissue.data));
+    const reissued = reissue.data.certificate;
+    assert.match(reissued.certificate_code, /^EP-\d{4}-[A-F0-9]{8}$/);
+    assert.notEqual(reissued.certificate_code, cert.certificate_code);
+    assert.equal(reissued.reissued_from_id, cert.id);
+    assert.equal(reissued.status, 'active');
+
+    const publicReissued = await api(`/api/public/certificates/${reissued.certificate_code}`);
+    assert.equal(publicReissued.status, 200);
+    assert.equal(publicReissued.data.valid, true);
+    const oldStillRevoked = await api(`/api/public/certificates/${cert.certificate_code}`);
+    assert.equal(oldStillRevoked.data.valid, false);
+
+    const registryAfterReissue = await api(`/api/courses/${course.id}/certificates`, { session: teacherSession });
+    assert.equal(registryAfterReissue.data.length, 2);
+    assert.equal(registryAfterReissue.data.filter((c) => c.status === 'active').length, 1);
+    assert.equal(registryAfterReissue.data.find((c) => c.id === reissued.id).reissued_from_id, cert.id);
+
+    // Перевипуск активного сертифіката: старий анулюється, новий стає єдиним активним
+    const reissueActive = await api(`/api/courses/${course.id}/certificates/${reissued.id}/reissue`, {
+        method: 'POST',
+        session: teacherSession
+    });
+    assert.equal(reissueActive.status, 201, JSON.stringify(reissueActive.data));
+    const third = reissueActive.data.certificate;
+    assert.equal(third.reissued_from_id, reissued.id);
+    const registryAfterActiveReissue = await api(`/api/courses/${course.id}/certificates`, { session: teacherSession });
+    assert.equal(registryAfterActiveReissue.data.length, 3);
+    const activeCerts = registryAfterActiveReissue.data.filter((c) => c.status === 'active');
+    assert.equal(activeCerts.length, 1);
+    assert.equal(activeCerts[0].id, third.id);
+    const oldActiveRevoked = await api(`/api/public/certificates/${reissued.certificate_code}`);
+    assert.equal(oldActiveRevoked.data.valid, false);
+    const newActiveValid = await api(`/api/public/certificates/${third.certificate_code}`);
+    assert.equal(newActiveValid.data.valid, true);
+
+    const certNotifications = await db.query(
+        "SELECT COUNT(*)::int AS count FROM notifications WHERE user_id = $1 AND type = 'certificate'",
+        [student.id]
+    );
+    assert.equal(certNotifications.rows[0].count, 3);
+
+    // Відрахування студента анулює активний сертифікат; перевипуск стає неможливим
+    const unenroll = await api(`/api/courses/${course.id}/students/${student.id}`, {
+        method: 'DELETE',
+        session: teacherSession
+    });
+    assert.equal(unenroll.status, 200, JSON.stringify(unenroll.data));
+    assert.deepEqual(unenroll.data.revoked_certificates, [third.certificate_code]);
+    const publicAfterUnenroll = await api(`/api/public/certificates/${third.certificate_code}`);
+    assert.equal(publicAfterUnenroll.data.valid, false);
+    const myCertsAfterUnenroll = await api('/api/users/my-certificates', { session: studentSession });
+    assert.equal(myCertsAfterUnenroll.data.length, 3);
+    assert.equal(myCertsAfterUnenroll.data.every((c) => c.status === 'revoked'), true);
+    const reissueAfterUnenroll = await api(`/api/courses/${course.id}/certificates/${third.id}/reissue`, {
+        method: 'POST',
+        session: teacherSession
+    });
+    assert.equal(reissueAfterUnenroll.status, 400);
+    assert.match(reissueAfterUnenroll.data.error, /не зарахований/);
+
+    const catalogAfterUnenroll = await api(`/api/public/courses/${course.id}`);
+    assert.equal(catalogAfterUnenroll.status, 200);
+    assert.equal(catalogAfterUnenroll.data.students_count, 1);
 });

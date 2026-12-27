@@ -2,54 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import axios from 'axios';
 import toast from 'react-hot-toast';
-import ReactQuill from 'react-quill-new';
-import 'react-quill-new/dist/quill.snow.css';
+import CourseFormModal from '../components/CourseFormModal';
+import ConfirmModal from '../components/ConfirmModal';
 import { getDeadlineInfo } from '../utils/date';
-
-const CreateCourseModal = ({ isOpen, onClose, onCreate }) => {
-    const [title, setTitle] = useState('');
-    const [description, setDescription] = useState('');
-
-    if (!isOpen) return null;
-
-    const handleSubmit = (e) => {
-        e.preventDefault();
-        onCreate({ title, description });
-        setTitle('');
-        setDescription('');
-    };
-
-    return (
-        <div className="modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
-            <div className="modal-panel w-full max-w-2xl overflow-hidden transform transition-all flex flex-col max-h-full my-auto">
-                <div className="px-8 py-6 border-b border-zinc-100 dark:border-zinc-800 flex justify-between items-center shrink-0">
-                    <h3 className="text-xl font-bold text-zinc-900 dark:text-zinc-100 tracking-tight">Створити новий курс</h3>
-                    <button onClick={onClose} className="text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors p-2 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800">
-                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-                    </button>
-                </div>
-                <form id="createCourseForm" onSubmit={handleSubmit} className="p-8 space-y-6 overflow-y-auto custom-scrollbar flex-1">
-                    <div className="space-y-6">
-                        <div>
-                            <label className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Назва курсу</label>
-                            <input type="text" placeholder="Наприклад: Основи програмування" value={title} onChange={(e) => setTitle(e.target.value)} required className="w-full px-4 py-3 bg-zinc-50 dark:bg-zinc-800 border-none dark:border dark:border-zinc-700 text-zinc-900 dark:text-white rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all sm:text-sm font-medium" />
-                        </div>
-                        <div>
-                            <label className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Опис курсу</label>
-                            <div className="rounded-xl overflow-hidden bg-zinc-50 dark:bg-zinc-800 dark:border dark:border-zinc-700">
-                                <ReactQuill theme="snow" value={description} onChange={setDescription} placeholder="Про що цей курс..." />
-                            </div>
-                        </div>
-                    </div>
-                </form>
-                <div className="px-8 py-6 border-t border-zinc-100 dark:border-zinc-800 flex justify-end gap-3 shrink-0">
-                    <button type="button" onClick={onClose} className="px-6 py-2.5 text-sm font-semibold text-zinc-600 dark:text-zinc-300 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 rounded-xl hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors">Скасувати</button>
-                    <button type="submit" form="createCourseForm" className="px-6 py-2.5 text-sm font-bold text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors shadow-md shadow-blue-600/20 dark:shadow-none">Створити курс</button>
-                </div>
-            </div>
-        </div>
-    );
-};
 
 function Dashboard() {
     const navigate = useNavigate();
@@ -60,6 +15,8 @@ function Dashboard() {
     const [deadlines, setDeadlines] = useState([]);
     const [enrolledCourseIds, setEnrolledCourseIds] = useState([]);
     const [isCourseModalOpen, setIsCourseModalOpen] = useState(false);
+    const [editingCourse, setEditingCourse] = useState(null);
+    const [deletingCourse, setDeletingCourse] = useState(null);
     const [progressMap, setProgressMap] = useState({});
     const [courseSearch, setCourseSearch] = useState('');
     const [courseFilter, setCourseFilter] = useState('all');
@@ -120,6 +77,41 @@ function Dashboard() {
         } catch (error) {
             toast.error('Помилка при створенні курсу');
         }
+    };
+
+    const refreshCourses = async () => {
+        const coursesResponse = await axios.get('/api/courses');
+        setCourses(Array.isArray(coursesResponse.data) ? coursesResponse.data : []);
+    };
+
+    const handleUpdateCourse = async ({ title, description }) => {
+        if (!editingCourse) return;
+        try {
+            await axios.put(`/api/courses/${editingCourse.id}`, { title, description });
+            await refreshCourses();
+            setIsCourseModalOpen(false);
+            setEditingCourse(null);
+            toast.success('Курс успішно оновлено!');
+        } catch (error) {
+            toast.error(error.response?.data?.error || 'Помилка при оновленні курсу');
+        }
+    };
+
+    const handleDeleteCourse = async () => {
+        if (!deletingCourse) return;
+        try {
+            await axios.delete(`/api/courses/${deletingCourse.id}`);
+            await refreshCourses();
+            setDeletingCourse(null);
+            toast.success('Курс успішно видалено');
+        } catch (error) {
+            toast.error(error.response?.data?.error || 'Помилка при видаленні курсу');
+        }
+    };
+
+    const openEditCourse = (course) => {
+        setEditingCourse(course);
+        setIsCourseModalOpen(true);
     };
 
     const handleEnroll = async (courseId) => {
@@ -325,6 +317,8 @@ function Dashboard() {
                         const courseProgress = progressMap[course.id];
                         const showProgress = user.role === 'student' && isEnrolled && courseProgress;
                         const progressPercentage = showProgress ? courseProgress.percentage : 0;
+                        const canManageCourse = user.role === 'admin'
+                            || (user.role === 'teacher' && course.teacher_id === user.id);
 
                         return (
                             <div key={course.id || `course-${index}`} className={`course-card group flex flex-col overflow-hidden relative${isEnrolled ? ' is-enrolled' : ''}`}>
@@ -380,6 +374,25 @@ function Dashboard() {
                                             </button>
                                         )}
                                     </div>
+
+                                    {canManageCourse && (
+                                        <div className="flex items-center gap-2 mt-4 pt-4 border-t border-zinc-100 dark:border-zinc-800">
+                                            <button
+                                                type="button"
+                                                onClick={() => openEditCourse(course)}
+                                                className="flex-1 px-3 py-2 text-xs font-bold rounded-xl border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors"
+                                            >
+                                                Редагувати
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setDeletingCourse(course)}
+                                                className="flex-1 px-3 py-2 text-xs font-bold rounded-xl border border-red-200 dark:border-red-900/50 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
+                                            >
+                                                Видалити
+                                            </button>
+                                        </div>
+                                    )}
                                 </div>
                             </div>
                         );
@@ -387,7 +400,25 @@ function Dashboard() {
                 </div>
             )}
 
-            <CreateCourseModal isOpen={isCourseModalOpen} onClose={() => setIsCourseModalOpen(false)} onCreate={handleCreateCourse} />
+            <CourseFormModal
+                key={editingCourse ? `edit-${editingCourse.id}` : 'new'}
+                isOpen={isCourseModalOpen}
+                course={editingCourse}
+                onClose={() => {
+                    setIsCourseModalOpen(false);
+                    setEditingCourse(null);
+                }}
+                onSubmit={editingCourse ? handleUpdateCourse : handleCreateCourse}
+            />
+            <ConfirmModal
+                isOpen={Boolean(deletingCourse)}
+                title="Видалити курс?"
+                message={deletingCourse
+                    ? `Курс «${deletingCourse.title}» буде видалено разом із завданнями, тестами, роботами студентів і сертифікатами. Цю дію неможливо скасувати.`
+                    : ''}
+                onClose={() => setDeletingCourse(null)}
+                onConfirm={handleDeleteCourse}
+            />
         </div>
     );
 }

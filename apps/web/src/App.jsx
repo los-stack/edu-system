@@ -11,16 +11,24 @@ import MyGrades from './pages/MyGrades';
 import AdminDashboard from './pages/AdminDashboard';
 import TakeQuiz from './pages/TakeQuiz';
 import Profile from './pages/Profile';
+import PublicCatalog from './pages/PublicCatalog';
+import ForgotPassword from './pages/ForgotPassword';
+import ResetPassword from './pages/ResetPassword';
+import VerifyEmail from './pages/VerifyEmail';
+import Certificates from './pages/Certificates';
+import VerifyCertificate from './pages/VerifyCertificate';
 
 import ProtectedRoute from './components/ProtectedRoute'; 
 import ThemeToggle from './components/ThemeToggle';
 import NotificationBell from './components/NotificationBell';
-import { API_BASE_URL } from './apiConfig';
+import { getApiAssetUrl } from './apiConfig';
+
+const AUTH_PAGE_PATHS = ['/', '/register', '/forgot-password', '/reset-password', '/verify-email'];
 
 function Navbar() {
   const location = useLocation();
   const navigate = useNavigate();
-  const isAuthPage = location.pathname === '/' || location.pathname === '/register';
+  const isAuthPage = AUTH_PAGE_PATHS.includes(location.pathname);
   
   const [user, setUser] = useState(null);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
@@ -59,27 +67,46 @@ function Navbar() {
     }
   };
 
-  const avatarPath = user?.avatar_url ? `${API_BASE_URL}${user.avatar_url}` : null;
+  const avatarPath = user?.avatar_url ? getApiAssetUrl(user.avatar_url) : null;
   const navLinkClass = ({ isActive }) => `app-nav-link${isActive ? ' is-active' : ''}`;
+  const brandTarget = isAuthPage ? '/' : (user ? '/dashboard' : '/catalog');
 
   return (
     <header className="app-header">
       <div className="app-header-inner">
-        <Link to={isAuthPage ? "/" : "/dashboard"} className="app-brand">
+        <Link to={brandTarget} className="app-brand">
             <span className="app-brand-mark" aria-hidden="true">e</span>
             <span className="app-brand-name">EPlatform<span className="app-brand-period">.</span></span>
         </Link>
 
-        {user && !isAuthPage && (
+        {!isAuthPage && (
           <nav className="app-nav" aria-label="Головна навігація">
-            <NavLink to="/dashboard" className={navLinkClass}>Навчання</NavLink>
-            {user.role === 'student' && <NavLink to="/my-grades" className={navLinkClass}>Мої оцінки</NavLink>}
-            {user.role === 'admin' && <NavLink to="/admin" className={navLinkClass}>Адміністрування</NavLink>}
+            {user ? (
+              <>
+                <NavLink to="/dashboard" className={navLinkClass}>Навчання</NavLink>
+                {user.role === 'student' && <NavLink to="/my-grades" className={navLinkClass}>Мої оцінки</NavLink>}
+                {user.role === 'student' && <NavLink to="/certificates" className={navLinkClass}>Сертифікати</NavLink>}
+                {user.role === 'admin' && <NavLink to="/admin" className={navLinkClass}>Адміністрування</NavLink>}
+                <NavLink to="/catalog" className={navLinkClass}>Каталог курсів</NavLink>
+              </>
+            ) : (
+              <>
+                <NavLink to="/catalog" className={navLinkClass}>Каталог курсів</NavLink>
+                <NavLink to="/verify-certificate" className={navLinkClass}>Перевірка сертифіката</NavLink>
+              </>
+            )}
           </nav>
         )}
 
         <div className="app-header-actions">
             <ThemeToggle />
+
+            {!isAuthPage && !user && (
+              <>
+                <Link to="/" className="ui-button-secondary">Увійти</Link>
+                <Link to="/register" className="ui-button-primary">Реєстрація</Link>
+              </>
+            )}
 
             {!isAuthPage && user && (
               <>
@@ -150,9 +177,17 @@ function App() {
           <Routes>
             <Route path="/" element={<Login />} />
             <Route path="/register" element={<Register />} />
+            <Route path="/forgot-password" element={<ForgotPassword />} />
+            <Route path="/reset-password" element={<ResetPassword />} />
+            <Route path="/verify-email" element={<VerifyEmail />} />
+            <Route path="/catalog" element={<PublicCatalog />} />
+            <Route path="/catalog/:id" element={<PublicCatalog />} />
+            <Route path="/verify-certificate" element={<VerifyCertificate />} />
+            <Route path="/verify-certificate/:code" element={<VerifyCertificate />} />
             <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
             <Route path="/course/:id" element={<ProtectedRoute><CoursePage /></ProtectedRoute>} />
             <Route path="/my-grades" element={<ProtectedRoute><MyGrades /></ProtectedRoute>} />
+            <Route path="/certificates" element={<ProtectedRoute><Certificates /></ProtectedRoute>} />
             <Route path="/quiz/:quizId" element={<ProtectedRoute><TakeQuiz /></ProtectedRoute>} />
             <Route path="/admin" element={<ProtectedRoute requiredRole="admin"><AdminDashboard /></ProtectedRoute>} />
             <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />

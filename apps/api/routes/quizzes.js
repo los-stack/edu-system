@@ -11,6 +11,7 @@ const {
     isEnrolled,
     findQuizWithCourse
 } = require('../utils/access');
+const { notifyMany, notifyUser } = require('../utils/notify');
 
 function validateQuizPayload(body) {
     const payload = body && typeof body === 'object' ? body : {};
@@ -69,6 +70,23 @@ function validateQuizPayload(body) {
     };
 }
 
+async function insertQuizQuestions(client, quizId, questions) {
+    for (const question of questions) {
+        const qRes = await client.query(
+            'INSERT INTO questions (quiz_id, question_text) VALUES ($1, $2) RETURNING id',
+            [quizId, question.question_text]
+        );
+        const questionId = qRes.rows[0].id;
+
+        for (let i = 0; i < question.options.length; i++) {
+            await client.query(
+                'INSERT INTO answers (question_id, answer_text, is_correct) VALUES ($1, $2, $3)',
+                [questionId, question.options[i], i === question.correct_option_index]
+            );
+        }
+    }
+}
+
 router.post('/course/:courseId', authMiddleware, roleMiddleware, async (req, res) => {
     try {
         const courseId = parseId(req.params.courseId);
@@ -97,20 +115,7 @@ router.post('/course/:courseId', authMiddleware, roleMiddleware, async (req, res
             );
             const createdQuizId = quizRes.rows[0].id;
 
-            for (const question of questions) {
-                const qRes = await client.query(
-                    'INSERT INTO questions (quiz_id, question_text) VALUES ($1, $2) RETURNING id',
-                    [createdQuizId, question.question_text]
-                );
-                const questionId = qRes.rows[0].id;
-
-                for (let i = 0; i < question.options.length; i++) {
-                    await client.query(
-                        'INSERT INTO answers (question_id, answer_text, is_correct) VALUES ($1, $2, $3)',
-                        [questionId, question.options[i], i === question.correct_option_index]
-                    );
-                }
-            }
+            await insertQuizQuestions(client, createdQuizId, questions);
 
             return createdQuizId;
         });
@@ -121,10 +126,12 @@ router.post('/course/:courseId', authMiddleware, roleMiddleware, async (req, res
                 const message = `Новий тест: "${title}" у курсі "${course.title}"`;
                 const link = `/course/${courseId}`;
 
-                await Promise.all(enrollments.rows.map((row) => db.query(
-                    'INSERT INTO notifications (user_id, message, type, link) VALUES ($1, $2, $3, $4)',
-                    [row.student_id, message, 'new_quiz', link]
-                )));
+                await notifyMany(enrollments.rows.map((row) => row.student_id), {
+                    message,
+                    type: 'new_quiz',
+                    link,
+                    emailSubject: `Новий тест у курсі "${course.title}"`
+                });
             }
         } catch (notifErr) {
             console.error('Помилка розсилки сповіщень про тест:', notifErr);
@@ -145,10 +152,13 @@ router.get('/course/:courseId', authMiddleware, async (req, res) => {
         const course = await findCourse(courseId, db);
         if (!course) return res.status(404).json({ error: 'Курс не знайдено' });
 
-        const result = await db.query(
-            'SELECT * FROM quizzes WHERE course_id = $1 ORDER BY created_at DESC',
-            [courseId]
-        );
+        const result = await db.query(`
+            SELECT q.*,
+                   (SELECT COUNT(*)::int FROM quiz_results qr WHERE qr.quiz_id = q.id) AS attempts_count
+            FROM quizzes q
+            WHERE q.course_id = $1
+            ORDER BY q.created_at DESC, q.id DESC
+        `, [courseId]);
         res.json(result.rows);
     } catch (error) {
         console.error(error);
@@ -186,12 +196,22 @@ router.get('/:quizId', authMiddleware, async (req, res) => {
         const quiz = await findQuizWithCourse(quizId, db);
         if (!quiz) return res.status(404).json({ error: 'Тест не знайдено' });
 
+        const canManage = canManageCourse(req.user, quiz);
+
         if (req.user.role === 'student') {
             const enrolled = await isEnrolled(db, req.user.id, quiz.course_id);
             if (!enrolled) {
                 return res.status(403).json({ error: 'Ви не зараховані на цей курс' });
             }
+        } else if (!canManage) {
+            return res.status(403).json({ error: 'Доступ заборонено. Тест доступний лише студентам курсу або викладачу.' });
         }
+
+        const attemptsRes = await db.query(
+            'SELECT COUNT(*)::int AS count FROM quiz_results WHERE quiz_id = $1',
+            [quizId]
+        );
+        const attemptsCount = attemptsRes.rows[0].count;
 
         const qRes = await db.query(
             'SELECT id, question_text FROM questions WHERE quiz_id = $1 ORDER BY id ASC',
@@ -200,33 +220,150 @@ router.get('/:quizId', authMiddleware, async (req, res) => {
         const questions = qRes.rows;
 
         if (questions.length === 0) {
-            return res.json({ ...quiz, questions: [] });
+            return res.json({ ...quiz, attempts_count: attemptsCount, questions: [] });
         }
 
         const questionIds = questions.map((q) => q.id);
         const aRes = await db.query(
-            'SELECT id, question_id, answer_text FROM answers WHERE question_id = ANY($1::int[]) ORDER BY id ASC',
+            `SELECT id, question_id, answer_text${canManage ? ', is_correct' : ''}
+             FROM answers WHERE question_id = ANY($1::int[]) ORDER BY id ASC`,
             [questionIds]
         );
 
-        const fullQuestions = questions.map((q) => ({
-            id: q.id,
-            text: q.question_text,
-            question_text: q.question_text,
-            options: aRes.rows
-                .filter((a) => a.question_id === q.id)
-                .map((a) => ({
+        const fullQuestions = questions.map((q) => {
+            const questionAnswers = aRes.rows.filter((a) => a.question_id === q.id);
+            const options = questionAnswers.map((a) => {
+                const option = {
                     id: a.id,
                     question_id: a.question_id,
                     text: a.answer_text,
                     answer_text: a.answer_text
-                }))
-        }));
+                };
+                if (canManage) {
+                    option.is_correct = a.is_correct === true;
+                }
+                return option;
+            });
 
-        res.json({ ...quiz, questions: fullQuestions });
+            const question = {
+                id: q.id,
+                text: q.question_text,
+                question_text: q.question_text,
+                options
+            };
+            if (canManage) {
+                question.correct_option_index = questionAnswers.findIndex((a) => a.is_correct === true);
+            }
+            return question;
+        });
+
+        res.json({ ...quiz, attempts_count: attemptsCount, questions: fullQuestions });
     } catch (error) {
         console.error(error);
         res.status(500).json({ error: 'Помилка завантаження тесту' });
+    }
+});
+
+router.put('/:quizId', authMiddleware, roleMiddleware, async (req, res) => {
+    try {
+        const quizId = parseId(req.params.quizId);
+        if (!quizId) return res.status(404).json({ error: 'Тест не знайдено' });
+
+        const quiz = await findQuizWithCourse(quizId, db);
+        if (!quiz) return res.status(404).json({ error: 'Тест не знайдено' });
+
+        if (!canManageCourse(req.user, quiz)) {
+            return res.status(403).json({
+                error: 'Доступ заборонено. Редагувати тест може лише викладач цього курсу або адміністратор.'
+            });
+        }
+
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const hasQuestions = Object.prototype.hasOwnProperty.call(body, 'questions');
+
+        if (hasQuestions) {
+            const validation = validateQuizPayload(body);
+            if (validation.error) {
+                return res.status(400).json({ error: validation.error });
+            }
+            const { title, description, questions } = validation.data;
+
+            const outcome = await db.withTransaction(async (client) => {
+                await client.query('SELECT id FROM quizzes WHERE id = $1 FOR UPDATE', [quizId]);
+                const attemptsRes = await client.query(
+                    'SELECT COUNT(*)::int AS count FROM quiz_results WHERE quiz_id = $1',
+                    [quizId]
+                );
+                if (attemptsRes.rows[0].count > 0) {
+                    return { status: 409, body: { error: 'Тест уже містить спроби студентів, тому редагування питань недоступне. Можна змінити лише назву та опис.' } };
+                }
+
+                const updatedRes = await client.query(
+                    'UPDATE quizzes SET title = $1, description = $2 WHERE id = $3 RETURNING *',
+                    [title, description, quizId]
+                );
+                await client.query('DELETE FROM questions WHERE quiz_id = $1', [quizId]);
+                await insertQuizQuestions(client, quizId, questions);
+
+                return { status: 200, body: { message: 'Тест успішно оновлено!', quiz: updatedRes.rows[0] } };
+            });
+
+            return res.status(outcome.status).json(outcome.body);
+        }
+
+        const hasTitle = Object.prototype.hasOwnProperty.call(body, 'title');
+        const hasDescription = Object.prototype.hasOwnProperty.call(body, 'description');
+        if (!hasTitle && !hasDescription) {
+            return res.status(400).json({ error: 'Вкажіть назву або опис тесту' });
+        }
+
+        let nextTitle = quiz.title;
+        if (hasTitle) {
+            if (typeof body.title !== 'string' || !body.title.trim()) {
+                return res.status(400).json({ error: 'Назва тесту є обовʼязковою' });
+            }
+            nextTitle = body.title.trim();
+        }
+
+        let nextDescription = quiz.description ?? '';
+        if (hasDescription) {
+            if (body.description !== null && typeof body.description !== 'string') {
+                return res.status(400).json({ error: 'Некоректний опис тесту' });
+            }
+            nextDescription = body.description ?? '';
+        }
+
+        const updated = await db.query(
+            'UPDATE quizzes SET title = $1, description = $2 WHERE id = $3 RETURNING *',
+            [nextTitle, nextDescription, quizId]
+        );
+
+        res.json({ message: 'Тест успішно оновлено!', quiz: updated.rows[0] });
+    } catch (error) {
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при оновленні тесту.' });
+    }
+});
+
+router.delete('/:quizId', authMiddleware, roleMiddleware, async (req, res) => {
+    try {
+        const quizId = parseId(req.params.quizId);
+        if (!quizId) return res.status(404).json({ error: 'Тест не знайдено' });
+
+        const quiz = await findQuizWithCourse(quizId, db);
+        if (!quiz) return res.status(404).json({ error: 'Тест не знайдено' });
+
+        if (!canManageCourse(req.user, quiz)) {
+            return res.status(403).json({
+                error: 'Доступ заборонено. Видаляти тест може лише викладач цього курсу або адміністратор.'
+            });
+        }
+
+        await db.query('DELETE FROM quizzes WHERE id = $1', [quizId]);
+        res.json({ message: 'Тест успішно видалено', deleted_id: quizId });
+    } catch (error) {
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при видаленні тесту.' });
     }
 });
 
@@ -344,10 +481,12 @@ router.post('/:quizId/submit', authMiddleware, async (req, res) => {
             const studentName = userQuery.rows[0]?.name || 'Студент';
             const message = `Студент ${studentName} здав тест "${quiz.title}" на ${score}/100`;
 
-            await db.query(
-                'INSERT INTO notifications (user_id, message, type, link) VALUES ($1, $2, $3, $4)',
-                [quiz.teacher_id, message, 'grade', `/course/${quiz.course_id}`]
-            );
+            await notifyUser(quiz.teacher_id, {
+                message,
+                type: 'grade',
+                link: `/course/${quiz.course_id}`,
+                emailSubject: `Студент ${studentName} здав тест "${quiz.title}"`
+            });
         } catch (notifErr) {
             console.error('Помилка надсилання сповіщення викладачу про здачу тесту:', notifErr);
         }
