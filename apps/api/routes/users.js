@@ -5,6 +5,10 @@ const authMiddleware = require('../middlewares/authMiddleware');
 const bcrypt = require('bcrypt'); 
 const multer = require('multer'); 
 const path = require('path');   
+const { body, validationResult } = require('express-validator');
+const { parseId } = require('../utils/access');
+const { APP_TIME_ZONE, getDateInTimeZone } = require('../utils/dates');
+const { getStudentProgress } = require('../utils/progress');
 
 const storage = multer.diskStorage({
     destination: function (req, file, cb) {
@@ -34,6 +38,85 @@ router.get('/profile', authMiddleware, async (req, res) => {
     }
 });
 
+const validateProfileUpdate = [
+    body('name')
+        .optional()
+        .isString().withMessage('Імʼя має бути рядком')
+        .bail()
+        .trim()
+        .isLength({ min: 2, max: 50 }).withMessage('Імʼя має бути від 2 до 50 символів'),
+
+    body('email')
+        .optional()
+        .isString().withMessage('Email має бути рядком')
+        .bail()
+        .trim()
+        .isLength({ max: 255 }).withMessage('Email занадто довгий')
+        .bail()
+        .isEmail().withMessage('Некоректний формат email-адреси'),
+
+    (req, res, next) => {
+        const errors = validationResult(req);
+        if (!errors.isEmpty()) {
+            return res.status(400).json({ error: errors.array()[0].msg });
+        }
+
+        const payload = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        if (payload.name === undefined && payload.email === undefined) {
+            return res.status(400).json({ error: 'Вкажіть імʼя або email для оновлення' });
+        }
+
+        req.body = payload;
+        next();
+    }
+];
+
+router.put('/profile', authMiddleware, validateProfileUpdate, async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const currentRes = await db.query(
+            'SELECT id, name, email FROM users WHERE id = $1',
+            [userId]
+        );
+        if (currentRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Користувача не знайдено' });
+        }
+
+        const current = currentRes.rows[0];
+        const nextName = req.body.name !== undefined ? req.body.name : current.name;
+        const nextEmail = req.body.email !== undefined ? req.body.email : current.email;
+
+        if (nextEmail !== current.email) {
+            const duplicateRes = await db.query(
+                'SELECT id FROM users WHERE email = $1 AND id <> $2',
+                [nextEmail, userId]
+            );
+            if (duplicateRes.rows.length > 0) {
+                return res.status(400).json({ error: 'Користувач з таким email вже існує' });
+            }
+        }
+
+        const updatedRes = await db.query(
+            `UPDATE users
+             SET name = $1, email = $2
+             WHERE id = $3
+             RETURNING id, name, email, role, avatar_url, created_at`,
+            [nextName, nextEmail, userId]
+        );
+
+        res.json({
+            message: 'Профіль успішно оновлено!',
+            user: updatedRes.rows[0]
+        });
+    } catch (error) {
+        if (error.code === '23505') {
+            return res.status(400).json({ error: 'Користувач з таким email вже існує' });
+        }
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка сервера при оновленні профілю' });
+    }
+});
+
 router.get('/my-grades', authMiddleware, async (req, res) => {
     try {
         const studentId = req.user.id;
@@ -44,7 +127,7 @@ router.get('/my-grades', authMiddleware, async (req, res) => {
                 a.title as item_title, 
                 g.score, 
                 g.feedback, 
-                a.due_date as created_at,  -- ВИПРАВЛЕНО: беремо дату дедлайну завдання (a.due_date) замість g.created_at
+                g.created_at as created_at,
                 'assignment' as type
             FROM grades g
             JOIN assignments a ON g.assignment_id = a.id
@@ -79,17 +162,20 @@ router.get('/my-grades', authMiddleware, async (req, res) => {
 router.get('/my-deadlines', authMiddleware, async (req, res) => {
     try {
         const studentId = req.user.id;
+        const todayInAppZone = getDateInTimeZone(new Date(), APP_TIME_ZONE);
 
         const query = `
             SELECT a.id, a.title, a.due_date, c.title AS course_title
             FROM assignments a
             JOIN enrollments e ON a.course_id = e.course_id
             JOIN courses c ON a.course_id = c.id
-            WHERE e.student_id = $1 AND a.due_date >= CURRENT_DATE
-            ORDER BY a.due_date ASC
+            WHERE e.student_id = $1
+              AND a.due_date IS NOT NULL
+              AND a.due_date >= $2::date
+            ORDER BY a.due_date ASC, a.id ASC
         `;
 
-        const deadlines = await db.query(query, [studentId]);
+        const deadlines = await db.query(query, [studentId, todayInAppZone]);
         res.json(deadlines.rows);
     } catch (error) {
         console.error(error.message);
@@ -107,6 +193,47 @@ router.get('/my-enrollments', authMiddleware, async (req, res) => {
     } catch (error) {
         console.error(error);
         res.status(500).json({ error: 'Помилка отримання підписок' });
+    }
+});
+
+router.get('/my-submissions', authMiddleware, async (req, res) => {
+    try {
+        const courseIdParam = req.query.courseId;
+        let courseId = null;
+        if (courseIdParam !== undefined && courseIdParam !== '') {
+            courseId = parseId(courseIdParam);
+            if (!courseId) {
+                return res.status(400).json({ error: 'Некоректний ідентифікатор курсу' });
+            }
+        }
+
+        const params = [req.user.id];
+        let courseFilter = '';
+        if (courseId) {
+            params.push(courseId);
+            courseFilter = 'AND a.course_id = $2';
+        }
+
+        const result = await db.query(`
+            SELECT
+                s.assignment_id,
+                s.student_id,
+                s.file_url,
+                s.submitted_at,
+                g.score,
+                g.feedback,
+                a.course_id
+            FROM submissions s
+            JOIN assignments a ON a.id = s.assignment_id
+            LEFT JOIN grades g ON g.assignment_id = s.assignment_id AND g.student_id = s.student_id
+            WHERE s.student_id = $1 ${courseFilter}
+            ORDER BY s.submitted_at DESC
+        `, params);
+
+        res.json(result.rows);
+    } catch (error) {
+        console.error(error.message);
+        res.status(500).json({ error: 'Помилка при отриманні власних зданих робіт' });
     }
 });
 
@@ -160,37 +287,8 @@ router.put('/password', authMiddleware, async (req, res) => {
 
 router.get('/my-progress', authMiddleware, async (req, res) => {
     try {
-        const studentId = req.user.id;
-        
-        const query = `
-            WITH course_tasks AS (
-                SELECT
-                    c.id AS course_id,
-                    (SELECT COUNT(*) FROM assignments WHERE course_id = c.id) AS total_assignments,
-                    (SELECT COUNT(*) FROM quizzes WHERE course_id = c.id) AS total_quizzes
-                FROM courses c
-                JOIN enrollments e ON c.id = e.course_id
-                WHERE e.student_id = $1
-            ),
-            student_completed AS (
-                SELECT
-                    c.id AS course_id,
-                    (SELECT COUNT(DISTINCT assignment_id) FROM submissions s JOIN assignments a ON s.assignment_id = a.id WHERE a.course_id = c.id AND s.student_id = $1) AS completed_assignments,
-                    (SELECT COUNT(DISTINCT quiz_id) FROM quiz_results qr JOIN quizzes q ON qr.quiz_id = q.id WHERE q.course_id = c.id AND qr.student_id = $1) AS completed_quizzes
-                FROM courses c
-                JOIN enrollments e ON c.id = e.course_id
-                WHERE e.student_id = $1
-            )
-            SELECT
-                ct.course_id,
-                (ct.total_assignments + ct.total_quizzes) AS total_tasks,
-                (sc.completed_assignments + sc.completed_quizzes) AS completed_tasks
-            FROM course_tasks ct
-            JOIN student_completed sc ON ct.course_id = sc.course_id;
-        `;
-        
-        const result = await db.query(query, [studentId]);
-        res.json(result.rows);
+        const rows = await getStudentProgress(db, req.user.id);
+        res.json(rows);
     } catch (error) {
         console.error(error.message);
         res.status(500).json({ error: 'Помилка при отриманні прогресу' });

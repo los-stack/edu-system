@@ -44,6 +44,7 @@ jobs:
       - name: Check JavaScript syntax
         run: |
           node --check server.js
-          for file in config/*.js middlewares/*.js routes/*.js; do
+          node --check app.js
+          for file in config/*.js middlewares/*.js routes/*.js utils/*.js; do
             node --check "$file"
           done

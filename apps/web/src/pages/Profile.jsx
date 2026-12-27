@@ -24,6 +24,15 @@ function Profile() {
                 setUser(res.data);
                 setName(res.data.name);
                 setEmail(res.data.email);
+
+                let storedUser = {};
+                try {
+                    storedUser = JSON.parse(localStorage.getItem('user')) || {};
+                } catch {
+                    storedUser = {};
+                }
+                localStorage.setItem('user', JSON.stringify({ ...storedUser, ...res.data }));
+                window.dispatchEvent(new Event('user-updated'));
             } catch (error) {
                 toast.error('Не вдалося завантажити профіль');
                 if (error.response?.status === 401) {
@@ -42,10 +51,18 @@ function Profile() {
         setIsSavingProfile(true);
         try {
             const res = await axios.put('/api/users/profile', { name, email });
-            setUser(res.data.user || res.data);
-            
-            const updatedUser = { ...JSON.parse(localStorage.getItem('user')), name, email };
-            localStorage.setItem('user', JSON.stringify(updatedUser));
+            const updatedUser = res.data.user || res.data;
+            setUser(updatedUser);
+            setName(updatedUser.name);
+            setEmail(updatedUser.email);
+
+            let storedUser = {};
+            try {
+                storedUser = JSON.parse(localStorage.getItem('user')) || {};
+            } catch {
+                storedUser = {};
+            }
+            localStorage.setItem('user', JSON.stringify({ ...storedUser, ...updatedUser }));
             window.dispatchEvent(new Event('user-updated'));
             
             toast.success('Особисті дані успішно оновлено!');

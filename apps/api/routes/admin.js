@@ -3,6 +3,9 @@ const router = express.Router();
 const db = require('../config/db');
 const authMiddleware = require('../middlewares/authMiddleware');
 const adminMiddleware = require('../middlewares/adminMiddleware'); 
+const { parseId } = require('../utils/access');
+
+const ALLOWED_ROLES = ['student', 'teacher', 'admin'];
 
 router.get('/users', authMiddleware, adminMiddleware, async (req, res) => {
     try {
@@ -16,13 +19,24 @@ router.get('/users', authMiddleware, adminMiddleware, async (req, res) => {
 
 router.put('/users/:id/role', authMiddleware, adminMiddleware, async (req, res) => {
     try {
-        const { id } = req.params;
-        const { role } = req.body;
+        const userId = parseId(req.params.id);
+        if (!userId) {
+            return res.status(404).json({ error: 'Користувача не знайдено' });
+        }
+
+        const role = req.body && typeof req.body === 'object' ? req.body.role : undefined;
+        if (typeof role !== 'string' || !ALLOWED_ROLES.includes(role)) {
+            return res.status(400).json({ error: 'Некоректна роль. Допустимі ролі: student, teacher, admin.' });
+        }
 
         const result = await db.query(
             'UPDATE users SET role = $1 WHERE id = $2 RETURNING id, name, role',
-            [role, id]
+            [role, userId]
         );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({ error: 'Користувача не знайдено' });
+        }
 
         res.json({ message: 'Роль успішно оновлено', user: result.rows[0] });
     } catch (err) {

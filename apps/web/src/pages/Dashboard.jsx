@@ -4,6 +4,7 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 import ReactQuill from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
+import { getDeadlineInfo } from '../utils/date';
 
 const CreateCourseModal = ({ isOpen, onClose, onCreate }) => {
     const [title, setTitle] = useState('');
@@ -88,8 +89,10 @@ function Dashboard() {
                     if (Array.isArray(progressRes.data)) {
                         progressRes.data.forEach(p => {
                             pMap[p.course_id] = {
-                                total: parseInt(p.total_tasks) || 0,
-                                completed: parseInt(p.completed_tasks) || 0
+                                total: Number(p.total_tasks) || 0,
+                                completed: Number(p.completed_tasks) || 0,
+                                percentage: Number(p.progress_percentage) || 0,
+                                isComplete: Boolean(p.is_complete)
                             };
                         });
                     }
@@ -130,8 +133,8 @@ function Dashboard() {
     };
 
     const urgentDeadlines = deadlines.filter(d => {
-        const daysLeft = (new Date(d.due_date) - new Date()) / (1000 * 60 * 60 * 24);
-        return daysLeft >= 0 && daysLeft <= 3;
+        const info = getDeadlineInfo(d.due_date);
+        return info.hasDeadline && !info.isOverdue && info.daysLeft <= 3;
     });
 
     if (!user) return <div className="flex justify-center items-center h-64"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div></div>;
@@ -207,8 +210,9 @@ function Dashboard() {
                             </h3>
                             <div className="space-y-3 max-h-35 overflow-y-auto custom-scrollbar pr-2">
                                 {deadlines.map(d => {
-                                    const daysLeft = Math.ceil((new Date(d.due_date) - new Date()) / (1000 * 60 * 60 * 24));
-                                    const isUrgent = daysLeft <= 3;
+                                    const deadlineInfo = getDeadlineInfo(d.due_date);
+                                    const daysLeft = deadlineInfo.daysLeft ?? 0;
+                                    const isUrgent = !deadlineInfo.isOverdue && daysLeft <= 3;
                                     return (
                                         <div key={d.id} className="flex justify-between items-center">
                                             <div className="truncate pr-4">
@@ -234,7 +238,7 @@ function Dashboard() {
                     <span className="ui-eyebrow">Навчальний простір</span>
                     <h2 className="mt-1 text-2xl font-extrabold text-zinc-900 dark:text-zinc-100 tracking-tight">Ваші курси</h2>
                 </div>
-                {user.role === 'teacher' && (
+                {(user.role === 'teacher' || user.role === 'admin') && (
                     <button onClick={() => setIsCourseModalOpen(true)} className="ui-button-primary">
                         <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth="2.5" aria-hidden="true"><path strokeLinecap="round" d="M12 5v14m-7-7h14"></path></svg>
                         Новий курс
@@ -320,9 +324,7 @@ function Dashboard() {
                         const isEnrolled = enrolledCourseIds.includes(course.id);
                         const courseProgress = progressMap[course.id];
                         const showProgress = user.role === 'student' && isEnrolled && courseProgress;
-                        const progressPercentage = showProgress && courseProgress.total > 0 
-                            ? Math.round((courseProgress.completed / courseProgress.total) * 100) 
-                            : 0;
+                        const progressPercentage = showProgress ? courseProgress.percentage : 0;
 
                         return (
                             <div key={course.id || `course-${index}`} className={`course-card group flex flex-col overflow-hidden relative${isEnrolled ? ' is-enrolled' : ''}`}>

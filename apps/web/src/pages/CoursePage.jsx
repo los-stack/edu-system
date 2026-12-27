@@ -7,6 +7,7 @@ import CommentSection from '../components/CommentSection';
 import CreateQuizModal from '../components/CreateQuizModal';
 import QuizResultsModal from '../components/QuizResultsModal';
 import { getApiAssetUrl } from '../apiConfig';
+import { formatDateOnly, getDeadlineInfo } from '../utils/date';
 
 function CoursePage() {
     const { id } = useParams(); 
@@ -21,6 +22,8 @@ function CoursePage() {
     const [myQuizResults, setMyQuizResults] = useState([]); 
     const [courseStudents, setCourseStudents] = useState([]); 
     const [analytics, setAnalytics] = useState(null); 
+    const [courseProgress, setCourseProgress] = useState(null);
+    const [isEnrolled, setIsEnrolled] = useState(false);
     const [error, setError] = useState('');
 
     const [activeTab, setActiveTab] = useState('content');
@@ -38,33 +41,67 @@ function CoursePage() {
                 const currentUser = profileRes.data;
                 setUser(currentUser);
 
-                const [courseRes, assignmentsRes, subRes, commentsRes, quizzesRes, studentsRes] = await Promise.all([
+                const [courseRes, assignmentsRes, quizzesRes] = await Promise.all([
                     axios.get(`/api/courses/${id}`),
                     axios.get(`/api/courses/${id}/assignments`),
-                    axios.get(`/api/courses/${id}/submissions`),
-                    axios.get(`/api/courses/${id}/comments`),
-                    axios.get(`/api/quizzes/course/${id}`),
-                    axios.get(`/api/courses/${id}/students`) 
+                    axios.get(`/api/quizzes/course/${id}`)
                 ]);
 
-                setCourse(courseRes.data);
+                const currentCourse = courseRes.data;
+                setCourse(currentCourse);
                 setAssignments(Array.isArray(assignmentsRes.data) ? assignmentsRes.data : []);
-                setSubmissions(Array.isArray(subRes.data) ? subRes.data : []);
-                setComments(Array.isArray(commentsRes.data) ? commentsRes.data : []);
                 setQuizzes(Array.isArray(quizzesRes.data) ? quizzesRes.data : []);
-                setCourseStudents(Array.isArray(studentsRes.data) ? studentsRes.data : []);
+
+                const canManageCourse = currentUser.role === 'admin' ||
+                    (currentUser.role === 'teacher' && currentCourse.teacher_id === currentUser.id);
 
                 if (currentUser.role === 'student') {
-                    const myResultsRes = await axios.get(`/api/quizzes/my-results/${id}`);
+                    const [myResultsRes, mySubmissionsRes, enrollmentsRes, progressRes] = await Promise.all([
+                        axios.get(`/api/quizzes/my-results/${id}`),
+                        axios.get('/api/users/my-submissions', { params: { courseId: id } }),
+                        axios.get('/api/users/my-enrollments'),
+                        axios.get('/api/users/my-progress')
+                    ]);
+                    const numericCourseId = Number(id);
+                    const enrolledIds = Array.isArray(enrollmentsRes.data) ? enrollmentsRes.data : [];
+                    const enrolled = enrolledIds.some(courseId => Number(courseId) === numericCourseId);
+                    const progressRows = Array.isArray(progressRes.data) ? progressRes.data : [];
+                    const progressRow = progressRows.find(row => Number(row.course_id) === numericCourseId) || null;
+
+                    setIsEnrolled(enrolled);
+                    setCourseProgress(progressRow);
                     setMyQuizResults(Array.isArray(myResultsRes.data) ? myResultsRes.data : []);
-                } else if (currentUser.role === 'teacher' || currentUser.role === 'admin') {
-                    const analyticsRes = await axios.get(`/api/courses/${id}/analytics`);
+                    setSubmissions(Array.isArray(mySubmissionsRes.data) ? mySubmissionsRes.data : []);
+                    setComments([]);
+                    setCourseStudents([]);
+                    setAnalytics(null);
+                } else if (canManageCourse) {
+                    const [subRes, commentsRes, studentsRes, analyticsRes] = await Promise.all([
+                        axios.get(`/api/courses/${id}/submissions`),
+                        axios.get(`/api/courses/${id}/comments`),
+                        axios.get(`/api/courses/${id}/students`),
+                        axios.get(`/api/courses/${id}/analytics`)
+                    ]);
+                    setSubmissions(Array.isArray(subRes.data) ? subRes.data : []);
+                    setComments(Array.isArray(commentsRes.data) ? commentsRes.data : []);
+                    setCourseStudents(Array.isArray(studentsRes.data) ? studentsRes.data : []);
                     setAnalytics(analyticsRes.data);
+                    setIsEnrolled(false);
+                    setCourseProgress(null);
+                } else {
+                    setSubmissions([]);
+                    setComments([]);
+                    setCourseStudents([]);
+                    setAnalytics(null);
+                    setIsEnrolled(false);
+                    setCourseProgress(null);
                 }
 
             } catch (fetchError) {
                 console.error('Помилка завантаження курсу:', fetchError);
-                setError('Не вдалося завантажити дані курсу. Можливо, ви не авторизовані.');
+                setError(fetchError.response?.status === 403
+                    ? 'У вас немає доступу до цього курсу.'
+                    : 'Не вдалося завантажити дані курсу. Можливо, ви не авторизовані.');
             }
         };
         fetchCourseData();
@@ -153,8 +190,8 @@ function CoursePage() {
                 return newState;
             });
 
-            const subRes = await axios.get(`/api/courses/${id}/submissions`);
-            setSubmissions(subRes.data);
+            const subRes = await axios.get('/api/users/my-submissions', { params: { courseId: id } });
+            setSubmissions(Array.isArray(subRes.data) ? subRes.data : []);
         } catch (submitErr) {
             console.error(submitErr);
         }
@@ -192,17 +229,12 @@ function CoursePage() {
     if (error) return <div className="p-8 text-center text-red-500 font-medium">{error}</div>;
     if (!course || !user) return <div className="flex justify-center items-center h-96"><div className="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-600"></div></div>;
 
-    let progressPercentage = 0;
-    if (user.role === 'student') {
-        const total = assignments.length + quizzes.length;
-        const completedAssignments = assignments.filter(a => {
-            const sub = submissionsMap[a.id]?.find(s => s.student_id === user.id);
-            return sub && sub.score !== null && sub.score !== undefined;
-        }).length;
-        
-        const completed = completedAssignments + myQuizResults.length;
-        progressPercentage = total === 0 ? 0 : Math.round((completed / total) * 100);
-    }
+    const canManage = user.role === 'admin' || (user.role === 'teacher' && course.teacher_id === user.id);
+    const canComment = canManage || (user.role === 'student' && isEnrolled);
+    const progressPercentage = user.role === 'student' && isEnrolled && courseProgress
+        ? Number(courseProgress.progress_percentage) || 0
+        : 0;
+    const isCourseComplete = Boolean(courseProgress?.is_complete);
 
     return (
         <div className="pb-12 mt-2">
@@ -220,7 +252,7 @@ function CoursePage() {
                         <div className="prose prose-lg dark:prose-invert text-zinc-500 dark:text-zinc-400 max-w-none line-clamp-2 wrap-break-word overflow-hidden" dangerouslySetInnerHTML={{ __html: course.description }}></div>
                     </div>
 
-                    {user.role === 'student' && (
+                    {user.role === 'student' && isEnrolled && (
                         <div className="w-full md:w-72 bg-zinc-50 dark:bg-zinc-800/40 p-6 rounded-3xl border border-zinc-100 dark:border-zinc-700/50 backdrop-blur-sm shrink-0 flex flex-col justify-center">
                             <div className="flex justify-between items-end mb-3">
                                 <span className="text-xs font-black text-zinc-400 uppercase tracking-widest">Прогрес</span>
@@ -230,7 +262,7 @@ function CoursePage() {
                                 <div className="bg-blue-600 h-2 rounded-full transition-all duration-1000" style={{ width: `${progressPercentage}%` }}></div>
                             </div>
                             
-                            {progressPercentage === 100 && (
+                            {isCourseComplete && (
                                 <button 
                                     onClick={async () => {
                                         const loadingToast = toast.loading('Генеруємо сертифікат...');
@@ -269,7 +301,7 @@ function CoursePage() {
                 >
                     Навчання
                 </button>
-                {(user.role === 'teacher' || user.role === 'admin') && (
+                {canManage && (
                     <button 
                         onClick={() => setActiveTab('submissions')}
                         data-active={activeTab === 'submissions'}
@@ -280,23 +312,30 @@ function CoursePage() {
                         {analytics?.pendingReviews > 0 && <span className="ml-2 bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full">{analytics.pendingReviews}</span>}
                     </button>
                 )}
-                <button 
-                    onClick={() => setActiveTab('students')}
-                    data-active={activeTab === 'students'}
-                    role="tab"
-                    aria-selected={activeTab === 'students'}
-                >
-                    Учасники {courseStudents.length > 0 && <span className="opacity-60 ml-1">({courseStudents.length})</span>}
-                </button>
+                {canManage && (
+                    <button
+                        onClick={() => setActiveTab('students')}
+                        data-active={activeTab === 'students'}
+                        role="tab"
+                        aria-selected={activeTab === 'students'}
+                    >
+                        Учасники {courseStudents.length > 0 && <span className="opacity-60 ml-1">({courseStudents.length})</span>}
+                    </button>
+                )}
             </div>
 
             <div className="space-y-12">
                 {activeTab === 'content' && (
                     <div className="grid grid-cols-1 gap-12">
+                        {user.role === 'student' && !isEnrolled && (
+                            <div className="page-surface p-6 border border-blue-100 dark:border-blue-500/20 bg-blue-50/50 dark:bg-blue-500/5 text-sm font-medium text-blue-700 dark:text-blue-300">
+                                Ви ще не зараховані на цей курс. Щоб здавати роботи, проходити тести й отримати сертифікат, запишіться на курс на панелі навчання.
+                            </div>
+                        )}
                         <section>
                             <div className="flex justify-between items-center mb-6">
                                 <h2 className="text-2xl font-black text-zinc-900 dark:text-white tracking-tight">Тести</h2>
-                                {(user.role === 'teacher' || user.role === 'admin') && (
+                                {canManage && (
                                     <button onClick={() => setIsQuizModalOpen(true)} className="p-2 bg-blue-600 text-white rounded-xl hover:bg-blue-50 transition-colors shadow-lg shadow-blue-500/20">
                                         <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4"></path></svg>
                                     </button>
@@ -317,12 +356,14 @@ function CoursePage() {
                                                         <span className="text-lg font-black text-green-600 dark:text-green-400">{myResult.score}%</span>
                                                         <p className="text-[10px] font-bold text-zinc-400">ПРОЙДЕНО</p>
                                                     </div>
-                                                ) : (
+                                                ) : isEnrolled ? (
                                                     <Link to={`/quiz/${quiz.id}`} className="px-5 py-2 bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 text-xs font-black rounded-xl hover:scale-105 transition-all shadow-md">ПРОЙТИ</Link>
+                                                ) : (
+                                                    <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 text-right">Після зарахування</span>
                                                 )
-                                            ) : (
+                                            ) : canManage ? (
                                                 <button onClick={() => setSelectedQuizForResults(quiz)} className="p-2 text-zinc-400 hover:text-blue-500 transition-colors"><svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"></path></svg></button>
-                                            )}
+                                            ) : null}
                                         </div>
                                     );
                                 })}
@@ -332,7 +373,7 @@ function CoursePage() {
                         <section>
                             <div className="flex justify-between items-center mb-6">
                                 <h2 className="text-2xl font-black text-zinc-900 dark:text-white tracking-tight">Завдання та лекції</h2>
-                                {(user.role === 'teacher' || user.role === 'admin') && (
+                                {canManage && (
                                     <button onClick={() => setIsAssignmentModalOpen(true)} className="p-2 bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 rounded-xl hover:opacity-80 transition-all shadow-lg">
                                         <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4"></path></svg>
                                     </button>
@@ -341,7 +382,16 @@ function CoursePage() {
                             <div className="space-y-6">
                                 {assignments.map(assignment => {
                                     const mySub = submissionsMap[assignment.id]?.find(s => s.student_id === user.id);
-                                    const isOverdue = new Date(assignment.due_date) < new Date();
+                                    const deadlineInfo = getDeadlineInfo(assignment.due_date);
+                                    const isOverdue = deadlineInfo.isOverdue;
+                                    const deadlineLabel = deadlineInfo.hasDeadline
+                                        ? `Дедлайн: ${formatDateOnly(assignment.due_date)}`
+                                        : 'Без дедлайну';
+                                    const deadlineClass = !deadlineInfo.hasDeadline
+                                        ? 'bg-zinc-50 dark:bg-zinc-500/10 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-500/20'
+                                        : isOverdue
+                                            ? 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-100 dark:border-red-500/20'
+                                            : 'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-100 dark:border-amber-500/20';
                                     const selectedFile = selectedFiles[assignment.id];
 
                                     return (
@@ -349,8 +399,8 @@ function CoursePage() {
                                             <div className="p-6 sm:p-8">
                                                 <div className="flex flex-col sm:flex-row justify-between items-start gap-4 mb-4">
                                                     <h3 className="text-xl font-bold text-zinc-900 dark:text-white wrap-break-word">{assignment.title}</h3>
-                                                    <span className={`shrink-0 px-3 py-1 text-[10px] font-black rounded-lg border uppercase tracking-widest ${isOverdue ? 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-100 dark:border-red-500/20' : 'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-100 dark:border-amber-500/20'}`}>
-                                                        Дедлайн: {new Date(assignment.due_date).toLocaleDateString()}
+                                                    <span className={`shrink-0 px-3 py-1 text-[10px] font-black rounded-lg border uppercase tracking-widest ${deadlineClass}`}>
+                                                        {deadlineLabel}
                                                     </span>
                                                 </div>
                                                 
@@ -360,7 +410,7 @@ function CoursePage() {
                                                     {assignment.file_url && <a href={getApiAssetUrl(assignment.file_url)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm font-bold text-blue-600 hover:text-blue-700 bg-blue-50 dark:bg-blue-500/10 px-4 py-2 rounded-xl transition-colors"><svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg> Завантажити матеріали</a>}
                                                 </div>
 
-                                                {user.role === 'student' && (
+                                                {user.role === 'student' && isEnrolled && (
                                                     <div className="mt-6 p-6 bg-zinc-50 dark:bg-zinc-800/40 rounded-3xl border border-zinc-100 dark:border-zinc-700/50">
                                                         <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
                                                             <div className="flex items-center gap-3">
@@ -414,7 +464,9 @@ function CoursePage() {
                                                     </div>
                                                 )}
                                             </div>
-                                            <CommentSection assignmentId={assignment.id} comments={commentsMap[assignment.id] || []} currentUser={user} isOpen={openComments.includes(assignment.id)} onToggle={toggleComments} onCommentSubmit={handleCommentSubmit} />
+                                            {canComment && (
+                                                <CommentSection assignmentId={assignment.id} comments={commentsMap[assignment.id] || []} currentUser={user} isOpen={openComments.includes(assignment.id)} onToggle={toggleComments} onCommentSubmit={handleCommentSubmit} />
+                                            )}
                                         </div>
                                     );
                                 })}
@@ -423,7 +475,7 @@ function CoursePage() {
                     </div>
                 )}
 
-                {activeTab === 'submissions' && (user.role === 'teacher' || user.role === 'admin') && (
+                {activeTab === 'submissions' && canManage && (
                     <div className="space-y-6">
                         <h2 className="text-2xl font-black text-zinc-900 dark:text-white tracking-tight">Роботи студентів</h2>
                         {submissions.length === 0 ? (
@@ -455,7 +507,7 @@ function CoursePage() {
                     </div>
                 )}
 
-                {activeTab === 'students' && (
+                {activeTab === 'students' && canManage && (
                     <div className="page-surface p-8">
                         <h2 className="text-2xl font-black text-zinc-900 dark:text-white tracking-tight mb-8">Студенти курсу</h2>
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">

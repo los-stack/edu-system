@@ -3,9 +3,12 @@ const router = express.Router();
 const db = require('../config/db');
 const authMiddleware = require('../middlewares/authMiddleware'); 
 const roleMiddleware = require('../middlewares/roleMiddleware'); 
+const requireCourseOwner = require('../middlewares/courseOwnerMiddleware');
 const { uploadCloud } = require('../config/cloudinary'); 
 const PDFDocument = require('pdfkit');
 const axios = require('axios');
+const { parseId, findCourse, isEnrolled } = require('../utils/access');
+const { getStudentProgress } = require('../utils/progress');
 
 const handleUpload = (req, res, next) => {
     uploadCloud.single('file')(req, res, (err) => {
@@ -37,7 +40,11 @@ router.get('/', authMiddleware, async (req, res) => {
 
 router.get('/:id', authMiddleware, async (req, res) => {
     try {
-        const courseId = req.params.id;
+        const courseId = parseId(req.params.id);
+        if (!courseId) {
+            return res.status(404).json({ error: 'Курс не знайдено' });
+        }
+
         const course = await db.query('SELECT * FROM courses WHERE id = $1', [courseId]);
         
         if (course.rows.length === 0) {
@@ -53,12 +60,21 @@ router.get('/:id', authMiddleware, async (req, res) => {
 
 router.post('/', authMiddleware, roleMiddleware, async (req, res) => {
     try {
-        const { title, description } = req.body;
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { title, description } = body;
+
+        if (typeof title !== 'string' || !title.trim()) {
+            return res.status(400).json({ error: 'Назва курсу є обовʼязковою' });
+        }
+        if (description !== undefined && description !== null && typeof description !== 'string') {
+            return res.status(400).json({ error: 'Некоректний опис курсу' });
+        }
+
         const teacherId = req.user.id;
 
         const newCourse = await db.query(
             'INSERT INTO courses (title, description, teacher_id) VALUES ($1, $2, $3) RETURNING *',
-            [title, description, teacherId]
+            [title.trim(), description ?? '', teacherId]
         );
 
         res.status(201).json({
@@ -73,14 +89,18 @@ router.post('/', authMiddleware, roleMiddleware, async (req, res) => {
 
 router.post('/:id/enroll', authMiddleware, async (req, res) => {
     try {
-        const courseId = req.params.id; 
+        const courseId = parseId(req.params.id);
         const studentId = req.user.id;  
 
         if (req.user.role !== 'student') {
             return res.status(403).json({ error: 'Тільки студенти можуть записуватися на курси.' });
         }
 
-        const courseCheck = await db.query('SELECT * FROM courses WHERE id = $1', [courseId]);
+        if (!courseId) {
+            return res.status(404).json({ error: 'Курс не знайдено.' });
+        }
+
+        const courseCheck = await db.query('SELECT id FROM courses WHERE id = $1', [courseId]);
         if (courseCheck.rows.length === 0) {
             return res.status(404).json({ error: 'Курс не знайдено.' });
         }
@@ -101,39 +121,45 @@ router.post('/:id/enroll', authMiddleware, async (req, res) => {
     }
 });
 
-router.post('/:id/assignments', authMiddleware, roleMiddleware, handleUpload, async (req, res) => {
+router.post('/:id/assignments', authMiddleware, roleMiddleware, requireCourseOwner, handleUpload, async (req, res) => {
     try {
-        const courseId = req.params.id;
-        const { title, description, due_date } = req.body;
-        
-        const fileUrl = req.file ? req.file.path : null;
+        const courseId = req.course.id;
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { title, description, due_date } = body;
 
-        const courseCheck = await db.query('SELECT * FROM courses WHERE id = $1', [courseId]);
-        if (courseCheck.rows.length === 0) {
-            return res.status(404).json({ error: 'Курс не знайдено.' });
+        if (typeof title !== 'string' || !title.trim()) {
+            return res.status(400).json({ error: 'Назва завдання є обовʼязковою' });
         }
+        if (description !== undefined && description !== null && typeof description !== 'string') {
+            return res.status(400).json({ error: 'Некоректний опис завдання' });
+        }
+
+        let dueDate = null;
+        if (due_date !== undefined && due_date !== null && due_date !== '') {
+            if (typeof due_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(due_date)) {
+                return res.status(400).json({ error: 'Некоректний формат дедлайну (очікується YYYY-MM-DD)' });
+            }
+            dueDate = due_date;
+        }
+
+        const fileUrl = req.file ? req.file.path : null;
 
         const newAssignment = await db.query(
             'INSERT INTO assignments (course_id, title, description, due_date, file_url) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-            [courseId, title, description, due_date, fileUrl]
+            [courseId, title.trim(), description ?? '', dueDate, fileUrl]
         );
 
         try {
-            const courseTitle = courseCheck.rows[0].title;
             const enrollments = await db.query('SELECT student_id FROM enrollments WHERE course_id = $1', [courseId]);
 
             if (enrollments.rows.length > 0) {
-                const message = `Нове завдання: "${title}" у курсі "${courseTitle}"`;
+                const message = `Нове завдання: "${title.trim()}" у курсі "${req.course.title}"`;
                 const link = `/course/${courseId}`;
 
-                const notificationQueries = enrollments.rows.map(row => {
-                    return db.query(
-                        'INSERT INTO notifications (user_id, message, type, link) VALUES ($1, $2, $3, $4)',
-                        [row.student_id, message, 'new_assignment', link]
-                    );
-                });
-
-                await Promise.all(notificationQueries);
+                await Promise.all(enrollments.rows.map((row) => db.query(
+                    'INSERT INTO notifications (user_id, message, type, link) VALUES ($1, $2, $3, $4)',
+                    [row.student_id, message, 'new_assignment', link]
+                )));
             }
         } catch (notifErr) {
             console.error(notifErr);
@@ -151,7 +177,15 @@ router.post('/:id/assignments', authMiddleware, roleMiddleware, handleUpload, as
 
 router.get('/:id/assignments', authMiddleware, async (req, res) => {
     try {
-        const courseId = req.params.id;
+        const courseId = parseId(req.params.id);
+        if (!courseId) {
+            return res.status(404).json({ error: 'Курс не знайдено.' });
+        }
+
+        const course = await findCourse(courseId, db);
+        if (!course) {
+            return res.status(404).json({ error: 'Курс не знайдено.' });
+        }
 
         const assignments = await db.query(
             'SELECT * FROM assignments WHERE course_id = $1 ORDER BY due_date ASC',
@@ -165,9 +199,9 @@ router.get('/:id/assignments', authMiddleware, async (req, res) => {
     }
 });
 
-router.get('/:id/students', authMiddleware, async (req, res) => {
+router.get('/:id/students', authMiddleware, requireCourseOwner, async (req, res) => {
     try {
-        const courseId = req.params.id;
+        const courseId = req.course.id;
         
         const query = `
             SELECT u.id, u.name, u.email 
@@ -184,9 +218,9 @@ router.get('/:id/students', authMiddleware, async (req, res) => {
     }
 });
 
-router.get('/:id/submissions', authMiddleware, async (req, res) => {
+router.get('/:id/submissions', authMiddleware, requireCourseOwner, async (req, res) => {
     try {
-        const courseId = req.params.id;
+        const courseId = req.course.id;
 
         const result = await db.query(`
             SELECT 
@@ -210,9 +244,9 @@ router.get('/:id/submissions', authMiddleware, async (req, res) => {
     }
 });
 
-router.get('/:id/comments', authMiddleware, async (req, res) => {
+router.get('/:id/comments', authMiddleware, requireCourseOwner, async (req, res) => {
     try {
-        const courseId = req.params.id;
+        const courseId = req.course.id;
         
         const query = `
             SELECT c.id, c.assignment_id, c.user_id, c.text, c.created_at, u.name AS user_name, u.role AS user_role
@@ -231,9 +265,9 @@ router.get('/:id/comments', authMiddleware, async (req, res) => {
     }
 });
 
-router.get('/:id/analytics', authMiddleware, async (req, res) => {
+router.get('/:id/analytics', authMiddleware, requireCourseOwner, async (req, res) => {
     try {
-        const courseId = req.params.id;
+        const courseId = req.course.id;
 
         const enrolledRes = await db.query('SELECT COUNT(*) FROM enrollments WHERE course_id = $1', [courseId]);
         const enrolledStudents = parseInt(enrolledRes.rows[0].count);
@@ -254,9 +288,10 @@ router.get('/:id/analytics', authMiddleware, async (req, res) => {
             ),
             completed_totals AS (
                 SELECT 
-                    (SELECT COUNT(DISTINCT (s.assignment_id, s.student_id)) 
-                     FROM submissions s 
-                     JOIN assignments a ON s.assignment_id = a.id 
+                    (SELECT COUNT(*)
+                     FROM submissions s
+                     JOIN assignments a ON s.assignment_id = a.id
+                     JOIN grades g ON g.assignment_id = s.assignment_id AND g.student_id = s.student_id
                      WHERE a.course_id = $1) AS completed_assignments,
                     
                     (SELECT COUNT(DISTINCT (qr.quiz_id, qr.student_id)) 
@@ -297,45 +332,33 @@ router.get('/:id/analytics', authMiddleware, async (req, res) => {
 
 router.get('/:id/certificate', authMiddleware, async (req, res) => {
     try {
-        const courseId = req.params.id;
-        const studentId = req.user.id;
-
         if (req.user.role !== 'student') {
             return res.status(403).json({ error: 'Сертифікати доступні лише студентам.' });
         }
 
-        const progressRes = await db.query(`
-            WITH course_totals AS (
-                SELECT 
-                    (SELECT COUNT(*) FROM assignments WHERE course_id = $1) AS total_assignments,
-                    (SELECT COUNT(*) FROM quizzes WHERE course_id = $1) AS total_quizzes
-            ),
-            student_completed AS (
-                SELECT 
-                    (SELECT COUNT(*) FROM submissions s 
-                     JOIN assignments a ON s.assignment_id = a.id 
-                     LEFT JOIN grades g ON g.assignment_id = s.assignment_id AND g.student_id = s.student_id
-                     WHERE a.course_id = $1 AND s.student_id = $2 AND g.score IS NOT NULL) AS graded_assignments,
-                    
-                    (SELECT COUNT(*) FROM quiz_results qr 
-                     JOIN quizzes q ON qr.quiz_id = q.id 
-                     WHERE q.course_id = $1 AND qr.student_id = $2) AS completed_quizzes
-            )
-            SELECT * FROM course_totals CROSS JOIN student_completed;
-        `, [courseId, studentId]);
+        const courseId = parseId(req.params.id);
+        if (!courseId) {
+            return res.status(404).json({ error: 'Курс не знайдено.' });
+        }
 
-        const progressData = progressRes.rows[0];
-        const totalTasks = parseInt(progressData.total_assignments) + parseInt(progressData.total_quizzes);
-        const completedTasks = parseInt(progressData.graded_assignments) + parseInt(progressData.completed_quizzes);
+        const course = await findCourse(courseId, db);
+        if (!course) {
+            return res.status(404).json({ error: 'Курс не знайдено.' });
+        }
 
-        if (totalTasks === 0 || completedTasks < totalTasks) {
+        const studentId = req.user.id;
+        const enrolled = await isEnrolled(db, studentId, courseId);
+        if (!enrolled) {
+            return res.status(403).json({ error: 'Сертифікат доступний лише зарахованим студентам курсу.' });
+        }
+
+        const progress = await getStudentProgress(db, studentId, courseId);
+        if (!progress || !progress.is_complete) {
             return res.status(403).json({ error: 'Сертифікат недоступний. Виконайте всі завдання та отримайте за них оцінки.' });
         }
 
         // Якщо перевірка пройдена — продовжуємо генерацію
-        const courseRes = await db.query('SELECT title FROM courses WHERE id = $1', [courseId]);
-        if (courseRes.rows.length === 0) return res.status(404).json({ error: 'Курс не знайдено.' });
-        const courseTitle = courseRes.rows[0].title;
+        const courseTitle = course.title;
 
         const userQuery = await db.query('SELECT name FROM users WHERE id = $1', [studentId]);
         const studentName = userQuery.rows[0]?.name || 'Студент';

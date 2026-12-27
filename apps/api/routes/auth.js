@@ -32,7 +32,7 @@ router.post('/register', [
 
     body('role')
         .optional()
-        .isIn(['student', 'teacher', 'admin']).withMessage('Вказана недопустима роль')
+        .isIn(['student', 'teacher']).withMessage('Вказана недопустима роль')
 ], async (req, res) => {
     
     const errors = validationResult(req);
@@ -42,6 +42,11 @@ router.post('/register', [
 
     try {
         const { name, email, password, role } = req.body;
+        const safeRole = role || 'student';
+
+        if (!['student', 'teacher'].includes(safeRole)) {
+            return res.status(400).json({ error: 'Вказана недопустима роль' });
+        }
 
         const userExists = await db.query('SELECT * FROM users WHERE email = $1', [email]);
         if (userExists.rows.length > 0) {
@@ -53,7 +58,7 @@ router.post('/register', [
 
         const newUser = await db.query(
             'INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, $4) RETURNING id, name, email, role',
-            [name, email, hashedPassword, role || 'student']
+            [name, email, hashedPassword, safeRole]
         );
 
         res.status(201).json({
@@ -62,6 +67,9 @@ router.post('/register', [
         });
 
     } catch (error) {
+        if (error.code === '23505') {
+            return res.status(400).json({ error: 'Користувач з таким email вже існує' });
+        }
         console.error(error.message);
         res.status(500).json({ error: 'Помилка сервера під час реєстрації' });
     }
