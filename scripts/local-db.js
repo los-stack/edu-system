@@ -29,7 +29,7 @@ const DB_NAME = process.env.LOCAL_DB_NAME || 'edu_system_dev';
 const EXPECTED_TABLES = [
   'users', 'courses', 'enrollments', 'assignments', 'submissions', 'grades',
   'comments', 'notifications', 'quizzes', 'questions', 'answers', 'quiz_results',
-  'user_tokens', 'grade_history', 'certificates'
+  'user_tokens', 'grade_history', 'certificates', 'schema_migrations'
 ];
 
 const EXPECTED_INDEXES = [
@@ -42,7 +42,7 @@ const EXPECTED_INDEXES = [
 ];
 
 const EXPECTED_CONSTRAINTS = {
-  p: 15,
+  p: 16,
   u: 7,
   f: 25,
   c: 6
@@ -209,12 +209,26 @@ function ensureDatabase() {
   console.log(`Створено базу даних "${DB_NAME}".`);
 }
 
-function applySchema() {
-  if (!fs.existsSync(SCHEMA_FILE)) {
-    throw new Error(`Не знайдено файл схеми: ${SCHEMA_FILE}`);
+function applyMigrations() {
+  const result = spawnSync(process.execPath, [path.join(ROOT_DIR, 'scripts', 'migrate.js'), 'up'], {
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      DATABASE_URL: process.env.DATABASE_URL || `postgres://${DB_USER}:${encodeURIComponent(ensurePassword())}@${DB_HOST}:${DB_PORT}/${DB_NAME}`,
+      DATABASE_SSL: process.env.DATABASE_SSL || 'false'
+    }
+  });
+  if (result.error) {
+    throw new Error(`Не вдалося запустити міграції: ${result.error.message}`);
   }
-  runPsql(DB_NAME, ['-f', SCHEMA_FILE]);
-  console.log(`Застосовано схему: ${path.relative(ROOT_DIR, SCHEMA_FILE)}`);
+  if (result.status !== 0) {
+    throw new Error(`Міграції завершилися з кодом ${result.status}`);
+  }
+}
+
+function applySchema() {
+  // Backward-compatible alias: schema is applied via SQL migrations.
+  applyMigrations();
 }
 
 function verifySchema() {
@@ -316,6 +330,7 @@ module.exports = {
   stop,
   ensureDatabase,
   applySchema,
+  applyMigrations,
   verifySchema,
   setup,
   reset,

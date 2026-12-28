@@ -1,24 +1,22 @@
-require('dotenv').config();
+﻿'use strict';
 
+const env = require('./config/env');
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const cookieParser = require('cookie-parser');
+const { notFound, errorHandler } = require('./middlewares/errorHandler');
 
 const app = express();
 
-app.set('trust proxy', 1);
+app.set('trust proxy', env.trustProxy);
 
 app.use(cors({
-    origin: [
-        'http://localhost:5173',
-        'https://edu-systemf.vercel.app',
-        'https://edu-system-6xs4ebnha-lroma7347-1814s-projects.vercel.app'
-    ],
+    origin: env.corsOrigins,
     credentials: true
 }));
 
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
@@ -47,7 +45,10 @@ const publicRoutes = require('./routes/public');
 app.use('/api/public', publicRoutes);
 
 app.get('/', (req, res) => {
-    res.send('Привіт! Сервер інформаційної системи успішно працює!');
+    res.json({ status: 'ok', message: 'EPlatform API працює.' });
 });
+
+app.use(notFound);
+app.use(errorHandler);
 
 module.exports = app;

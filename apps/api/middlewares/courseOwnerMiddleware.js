@@ -19,7 +19,7 @@ module.exports = async function requireCourseOwner(req, res, next) {
         req.course = course;
         next();
     } catch (error) {
-        console.error(error);
+        console.error('Помилка перевірки доступу до курсу:', error.message);
         res.status(500).json({ error: 'Помилка перевірки доступу до курсу' });
     }
 };

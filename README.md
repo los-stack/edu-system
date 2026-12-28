@@ -19,16 +19,18 @@ edu-system/
 │   └── web/                   # React SPA (Vite)
 ├── scripts/
 │   ├── local-db.js            # керування локальним кластером PostgreSQL
+│   ├── migrate.js             # SQL-міграції (up/status/down)
 │   ├── setup-env.js           # генерація локальних .env
 │   └── baseline-smoke.js      # smoke-перевірка API
 ├── .github/workflows/ci.yml   # lint, build, перевірка синтаксису API
+├── LICENSE                    # MIT
 ├── package.json               # єдині команди запуску з кореня
 └── README.md
 ```
 
 ## Швидкий старт (Windows, VS Code)
 
-Потрібні Node.js 20.19+ (або 22.12+) і встановлений PostgreSQL 17 (потрібні CLI-утиліти `initdb`, `pg_ctl`, `psql`). Системна служба PostgreSQL і наявні на ній бази не використовуються.
+Потрібні Node.js 20.19+ (або 22.12+) з npm 10+ і встановлений PostgreSQL 17 (потрібні CLI-утиліти `initdb`, `pg_ctl`, `psql`). Системна служба PostgreSQL і наявні на ній бази не використовуються.
 
 ```powershell
 git clone https://github.com/los-stack/edu-system.git
@@ -46,7 +48,7 @@ npm run setup
 Що робить `npm run setup`:
 
 - створює ізольований локальний кластер PostgreSQL у `.local/pgdata` на `localhost:5433` (не змінює системну службу на порту 5432);
-- створює базу `edu_system_dev` і застосовує `apps/api/database/schema.sql` (15 таблиць, індекси, обмеження);
+- створює базу `edu_system_dev` і застосовує SQL-міграції з `apps/api/database/migrations` (15 таблиць проєкту + службова `schema_migrations`, індекси, обмеження);
 - генерує випадкові облікові дані БД і `JWT_SECRET`, створює `apps/api/.env` та `apps/web/.env` (файли ігноруються Git);
 - перевіряє наявність таблиць, індексів і обмежень.
 
@@ -66,7 +68,7 @@ npm run dev:web
 
 ### Власний сервер PostgreSQL (необов'язково)
 
-Замість локального кластера можна використати звичайний PostgreSQL: створіть порожню базу `edu_system`, виконайте `apps/api/database/schema.sql`, скопіюйте `apps/api/.env.example` → `apps/api/.env` і `apps/web/.env.example` → `apps/web/.env` та заповніть `DATABASE_URL` (закодуйте спецсимволи пароля для URL). Після цього запускайте `npm run dev:api` і `npm run dev:web`.
+Замість локального кластера можна використати звичайний PostgreSQL: створіть порожню базу `edu_system`, скопіюйте `apps/api/.env.example` → `apps/api/.env` і `apps/web/.env.example` → `apps/web/.env`, заповніть `DATABASE_URL` (закодуйте спецсимволи пароля для URL) та застосуйте міграції командою `npm run migrate`. Після цього запускайте `npm run dev:api` і `npm run dev:web`.
 
 ## Команди з кореня
 
@@ -78,12 +80,31 @@ npm run dev:web
 | `npm run dev:web` | Запустити Vite dev-сервер |
 | `npm run db:start` / `npm run db:stop` | Запустити / зупинити локальний PostgreSQL (`.local/pgdata`) |
 | `npm run db:status` | Показати стан кластера та перевірити схему |
-| `npm run db:setup` | Ініціалізувати кластер (якщо треба) і застосувати `schema.sql` |
-| `npm run db:reset` | **Перестворити** локальну базу `edu_system_dev` (лише для розробки) |
+| `npm run db:setup` | Ініціалізувати кластер (якщо треба) і застосувати міграції |
+| `npm run db:reset` | **Перестворити** локальну базу `edu_system_dev` і застосувати міграції (лише для розробки) |
+| `npm run migrate` | Застосувати pending SQL-міграції (`apps/api/database/migrations`) |
+| `npm run migrate:status` | Показати стан міграцій (applied/pending) |
+| `npm run migrate:down` | Відкотити останню міграцію (для baseline потрібно `npm run migrate:down -- --yes`; деструктивно) |
 | `npm run smoke` | Smoke-перевірка API для трьох ролей (потрібен запущений API; тестові дані прибираються) |
 | `npm run test:api` | Інтеграційні тести API (Node test runner; потрібна запущена локальна БД) |
 | `npm run lint` | ESLint для `apps/web` |
 | `npm run build` | Production-збірка `apps/web` |
+
+## Міграції БД
+
+- Міграції лежать у `apps/api/database/migrations` у форматі `NNN_name.up.sql` (+ опційний `NNN_name.down.sql`).
+- Базова міграція `001_baseline_schema.up.sql` відповідає `apps/api/database/schema.sql` (канонічна схема).
+- Стан застосованих міграцій зберігається в таблиці `schema_migrations`.
+
+Команди:
+
+```powershell
+npm run migrate          # застосувати pending-міграції
+npm run migrate:status   # перевірити стан
+npm run migrate:down     # відкотити останню міграцію (потрібен .down.sql)
+```
+
+**Production-застосування:** перед деплоєм зробити backup БД, потім виконати `npm run migrate` (або `node scripts/migrate.js up`) з production `DATABASE_URL`/SSL-змінними у середовищі. Для відкату — виконати `npm run migrate:down` лише якщо є відповідний `.down.sql` і відкат безпечний для даних; інакше відновити БД з backup. Baseline-відкат (`001_baseline_schema`) є деструктивним і вимагає `--yes`.
 
 ## Змінні середовища
 
@@ -98,7 +119,9 @@ npm run dev:web
 | `NODE_ENV` | `development` | `production` на сервері |
 | `LOCAL_UPLOADS` | `true` | Локальні файли в `apps/api/uploads` |
 | `FRONTEND_URL` | `http://localhost:5173` | База для посилань у листах (підтвердження email, скидання пароля, сповіщення) |
-| `CLOUDINARY_*` | відсутні | Потрібні для production-завантажень (див. `.env.example`) |
+| `CORS_ORIGINS` | `http://localhost:5173` | Дозволені origin через кому; у production обов’язково задайте явний список |
+| `TRUST_PROXY` | `1` | Кількість проксі-хопів для Express `trust proxy`; `false` — не довіряти `X-Forwarded-*` |
+| `CLOUDINARY_*` | відсутні | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` — потрібні для production-завантажень (див. `.env.example`) |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | відсутні | SMTP-сервер для листів; без `SMTP_HOST` листи локально не надсилаються |
 | `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | відсутні | Облікові дані та відправник листів |
 
@@ -131,8 +154,11 @@ npm run smoke      # потрібні запущені API і локальна �
 
 ## Розгортання
 
-Frontend розгортається на Vercel (root directory `apps/web`), backend — на Render (root directory `apps/api`). У середовищі розгортання задайте production `DATABASE_URL`, `JWT_SECRET`, `NODE_ENV=production`, `FRONTEND_URL` (публічна адреса frontend), `SMTP_*` для листів і облікові дані Cloudinary. Використовуйте HTTPS, `HttpOnly` cookies і дозволений CORS-origin. Не переносьте локальні `.env` чи `.env.example` у production.
+Frontend розгортається на Vercel (root directory `apps/web`), backend — на Render (root directory `apps/api`). У середовищі розгортання задайте production `DATABASE_URL`, `JWT_SECRET` (мін. 32 символи, не дефолтний), `NODE_ENV=production`, `FRONTEND_URL`, `CORS_ORIGINS` (через кому, лише дозволені домени frontend), `SMTP_*` для листів і облікові дані Cloudinary. Використовуйте HTTPS, `HttpOnly` cookies. Не переносьте локальні `.env` у production.
+
+- **Перевірка конфігу:** у `NODE_ENV=production` сервер відмовляється стартувати без валідних `JWT_SECRET`, `DATABASE_URL` і `CORS_ORIGINS`.
+- **БД:** перед релізом зробіть backup, потім застосуйте міграції: `npm run migrate` (або `node scripts/migrate.js up`) з production змінними середовища. Для відкату використовуйте `npm run migrate:down` лише за наявності безпечного `.down.sql`; інакше відновіть БД з backup.
 
 ## Ліцензія
 
-MIT
+MIT — див. файл [LICENSE](LICENSE).

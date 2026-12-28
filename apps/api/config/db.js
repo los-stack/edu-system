@@ -1,24 +1,26 @@
-const pg = require('pg');
-const { Pool } = pg;
-require('dotenv').config();
+﻿'use strict';
 
-// DATE (OID 1082) — це календарна дата без часу/часового поясу.
-// Повертаємо її як рядок YYYY-MM-DD, щоб pg не зсував дату через локальний TZ.
+const pg = require('pg');
+const env = require('./env');
+
+const { Pool } = pg;
+
+// DATE (OID 1082) — повертаємо як YYYY-MM-DD без зсуву часової зони.
 pg.types.setTypeParser(1082, (value) => value);
 
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_SSL === 'false' ? false : {
-    rejectUnauthorized: false 
+  connectionString: env.databaseUrl,
+  ssl: env.databaseSsl === 'false' ? false : {
+    rejectUnauthorized: false
   }
 });
 
 pool.on('connect', () => {
-  console.log('Успішне підключення до PostgreSQL!');
+  console.log('Підключено до PostgreSQL.');
 });
 
 pool.on('error', (err) => {
-  console.error('Неочікувана помилка idle-клієнта PostgreSQL:', err.message);
+  console.error('Несподівана помилка idle-клієнта PostgreSQL:', err.message);
 });
 
 const query = (text, params) => pool.query(text, params);

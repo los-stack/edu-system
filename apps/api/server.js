@@ -1,14 +1,13 @@
-require('dotenv').config();
+﻿'use strict';
 
-if (!process.env.JWT_SECRET) {
-    console.error('FATAL ERROR: JWT_SECRET is not defined in the environment variables.');
-    process.exit(1);
-}
-
+const env = require('./config/env');
 const app = require('./app');
 
-const PORT = process.env.PORT || 5000;
+const server = app.listen(env.port, () => {
+    console.log(`Сервер запущено на порті ${env.port}.`);
+});
 
-app.listen(PORT, () => {
-    console.log(`Сервер запущено на порту ${PORT}.`);
+server.on('error', (error) => {
+    console.error('Server listen error:', error.message);
+    process.exit(1);
 });

@@ -21,6 +21,10 @@
     "dev:web": "npm --prefix apps/web run dev",
     "start:api": "npm --prefix apps/api start",
     "lint": "npm --prefix apps/web run lint",
-    "build": "npm --prefix apps/web run build"
-  }
+    "build": "npm --prefix apps/web run build",
+    "migrate": "node scripts/migrate.js up",
+    "migrate:status": "node scripts/migrate.js status",
+    "migrate:down": "node scripts/migrate.js down"
+  },
+  "license": "MIT"
 }

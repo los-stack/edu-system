@@ -1,5 +1,8 @@
+﻿'use strict';
+
 const jwt = require('jsonwebtoken');
 const db = require('../config/db');
+const env = require('../config/env');
 
 module.exports = async function (req, res, next) {
     const token = req.cookies.token;
@@ -10,7 +13,7 @@ module.exports = async function (req, res, next) {
 
     let decoded;
     try {
-        decoded = jwt.verify(token, process.env.JWT_SECRET || 'secretkey');
+        decoded = jwt.verify(token, env.jwtSecret);
     } catch (err) {
         res.clearCookie('token');
         return res.status(401).json({ error: 'Сесія закінчилась. Будь ласка, увійдіть знову.' });

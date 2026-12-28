@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Інтеграційні тести T2.1–T3.5.
+ * Інтеграційні тести T2.1–T4.1.
  *
  * Запускають Express-застосунок у процесі на випадковому порту та працюють із
  * локальною БД із apps/api/.env (кластер має бути запущений: npm run db:status).
@@ -2768,4 +2768,468 @@ test('T3.5: публічний каталог і реєстр сертифіка
     const catalogAfterUnenroll = await api(`/api/public/courses/${course.id}`);
     assert.equal(catalogAfterUnenroll.status, 200);
     assert.equal(catalogAfterUnenroll.data.students_count, 1);
+});
+
+test('T4.1: валідація вхідних даних API повертає 400/404 без 500', async () => {
+    const assertJsonError = async (responsePromise, status, pattern) => {
+        const res = await responsePromise;
+        assert.equal(res.status, status, `expected ${status}, got ${res.status}: ${JSON.stringify(res.data)}`);
+        assert.equal(res.data && typeof res.data.error, 'string', `missing error string: ${JSON.stringify(res.data)}`);
+        if (pattern) assert.match(res.data.error, pattern);
+        return res;
+    };
+
+    // Сире тіло запиту: некоректний JSON, завеликий payload і непідтримуване кодування
+    const badJsonRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"email": '
+    });
+    assert.equal(badJsonRes.status, 400);
+    const badJson = await badJsonRes.json();
+    assert.equal(typeof badJson.error, 'string');
+
+    const hugeBody = JSON.stringify({ email: 'a'.repeat(1100000), password: 'x' });
+    const hugeRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: hugeBody
+    });
+    assert.equal(hugeRes.status, 413);
+    const hugeData = await hugeRes.json();
+    assert.equal(typeof hugeData.error, 'string');
+
+    const charsetRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=iso-8859-1' },
+        body: '{}'
+    });
+    assert.equal(charsetRes.status, 415);
+    const charsetData = await charsetRes.json();
+    assert.equal(typeof charsetData.error, 'string');
+
+    // Без тіла запиту auth-контролери не падають з 500
+    for (const endpoint of ['/api/auth/register', '/api/auth/login', '/api/auth/forgot-password']) {
+        const res = await fetch(`${baseUrl}${endpoint}`, { method: 'POST' });
+        assert.equal(res.status, 400, `${endpoint} without body`);
+        const data = await res.json();
+        assert.equal(typeof data.error, 'string');
+    }
+
+    // 404 у JSON для невідомих маршрутів (API і поза API)
+    await assertJsonError(api('/api/no-such-route'), 404, /не знайдено/i);
+    await assertJsonError(api('/no-such-route'), 404, /не знайдено/i);
+
+    // Реєстрація та вхід: некоректні дані
+    await assertJsonError(api('/api/auth/register', { method: 'POST', json: {} }), 400);
+    await assertJsonError(api('/api/auth/register', {
+        method: 'POST',
+        json: { name: 'ITest Bad', email: 'not-an-email', password: PASSWORD }
+    }), 400, /email/i);
+    await assertJsonError(api('/api/auth/register', {
+        method: 'POST',
+        json: { name: 'ITest Bad', email: makeEmail('badpass'), password: 'short' }
+    }), 400, /пароль/i);
+    await assertJsonError(api('/api/auth/login', { method: 'POST', json: {} }), 400);
+
+    // Окремі користувачі для перевірки валідації на захищених маршрутах
+    const vTeacher = await registerUser('vteacher', 'ITest Validation Teacher', 'teacher');
+    const vStudent = await registerUser('vstudent', 'ITest Validation Student', 'student');
+    const teacherSession = await loginUser(vTeacher);
+    const studentSession = await loginUser(vStudent);
+
+    // Курси
+    await assertJsonError(api('/api/courses', { method: 'POST', session: teacherSession, json: { title: '   ' } }), 400);
+    await assertJsonError(api('/api/courses', { method: 'POST', session: teacherSession, json: { title: 123 } }), 400);
+    await assertJsonError(api('/api/courses', {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: 'x'.repeat(256) }
+    }), 400);
+    await assertJsonError(api('/api/courses', {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: 'ITest Bad Description', description: 42 }
+    }), 400);
+    await assertJsonError(api('/api/courses/abc', { session: teacherSession }), 404);
+
+    const createdCourse = await api('/api/courses', {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: `ITest Validation Course ${stamp}`, description: 'valid' }
+    });
+    assert.equal(createdCourse.status, 201, JSON.stringify(createdCourse.data));
+    const validationCourse = createdCourse.data.course;
+
+    await assertJsonError(api(`/api/courses/${validationCourse.id}`, {
+        method: 'PUT', session: teacherSession, json: {}
+    }), 400);
+    await assertJsonError(api(`/api/courses/${validationCourse.id}`, {
+        method: 'PUT', session: teacherSession, json: { title: '  ' }
+    }), 400);
+    await assertJsonError(api(`/api/courses/${validationCourse.id}`, {
+        method: 'PUT', session: teacherSession, json: { description: [] }
+    }), 400);
+    await assertJsonError(api('/api/courses/abc', {
+        method: 'PUT', session: teacherSession, json: { title: 'Valid' }
+    }), 404);
+
+    const enroll = await api(`/api/courses/${validationCourse.id}/enroll`, {
+        method: 'POST', session: studentSession
+    });
+    assert.equal(enroll.status, 201, JSON.stringify(enroll.data));
+
+    // Завдання
+    await assertJsonError(api(`/api/courses/${validationCourse.id}/assignments`, {
+        method: 'POST', session: teacherSession, json: { title: '   ' }
+    }), 400);
+    await assertJsonError(api(`/api/courses/${validationCourse.id}/assignments`, {
+        method: 'POST', session: teacherSession, json: { title: 'ITest Bad Due', due_date: '2026-02-30' }
+    }), 400, /дата/i);
+    await assertJsonError(api(`/api/courses/${validationCourse.id}/assignments`, {
+        method: 'POST', session: teacherSession, json: { title: 'ITest Bad Due', due_date: '31.12.2026' }
+    }), 400, /формат/i);
+    await assertJsonError(api(`/api/courses/${validationCourse.id}/assignments`, {
+        method: 'POST', session: teacherSession, json: { title: 'ITest Bad Desc', description: 10 }
+    }), 400);
+
+    const createdAssignment = await api(`/api/courses/${validationCourse.id}/assignments`, {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: 'ITest Validation Assignment', description: 'desc', due_date: '2026-12-31' }
+    });
+    assert.equal(createdAssignment.status, 201, JSON.stringify(createdAssignment.data));
+    const validationAssignment = createdAssignment.data.assignment;
+
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}`, {
+        method: 'PUT', session: teacherSession, json: {}
+    }), 400);
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}`, {
+        method: 'PUT', session: teacherSession, json: { title: '  ' }
+    }), 400);
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}`, {
+        method: 'PUT', session: teacherSession, json: { description: 12 }
+    }), 400);
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}`, {
+        method: 'PUT', session: teacherSession, json: { due_date: '2026-13-01' }
+    }), 400);
+    await assertJsonError(api('/api/assignments/abc', {
+        method: 'PUT', session: teacherSession, json: { title: 'Valid title' }
+    }), 404);
+
+    // Оцінювання
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}/grade`, {
+        method: 'POST', session: teacherSession, json: {}
+    }), 400, /студент/i);
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}/grade`, {
+        method: 'POST', session: teacherSession, json: { student_id: 'abc', score: 50 }
+    }), 400);
+    for (const badScore of [101, -1, 50.5, 'not-a-number']) {
+        await assertJsonError(api(`/api/assignments/${validationAssignment.id}/grade`, {
+            method: 'POST', session: teacherSession, json: { student_id: vStudent.id, score: badScore }
+        }), 400, /Оцінка/);
+    }
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}/grade`, {
+        method: 'POST',
+        session: teacherSession,
+        json: { student_id: vStudent.id, score: 50, feedback: { bad: true } }
+    }), 400);
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}/grade`, {
+        method: 'POST',
+        session: teacherSession,
+        json: { student_id: vStudent.id, score: 50, feedback: 'x'.repeat(5001) }
+    }), 400);
+    await assertJsonError(api('/api/assignments/abc/grade', {
+        method: 'POST', session: teacherSession, json: { student_id: vStudent.id, score: 50 }
+    }), 404);
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}/grade`, {
+        method: 'PUT', session: teacherSession, json: {}
+    }), 400);
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}/grade`, {
+        method: 'PUT', session: teacherSession, json: { student_id: vStudent.id, score: 50 }
+    }), 404);
+
+    // Коментарі
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}/comments`, {
+        method: 'POST', session: studentSession, json: {}
+    }), 400);
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}/comments`, {
+        method: 'POST', session: studentSession, json: { text: '   ' }
+    }), 400);
+    await assertJsonError(api(`/api/assignments/${validationAssignment.id}/comments`, {
+        method: 'POST', session: studentSession, json: { text: 'x'.repeat(5001) }
+    }), 400);
+    await assertJsonError(api('/api/assignments/abc/comments', {
+        method: 'POST', session: studentSession, json: { text: 'hello' }
+    }), 404);
+
+    // Тести
+    await assertJsonError(api(`/api/quizzes/course/${validationCourse.id}`, {
+        method: 'POST', session: teacherSession, json: {}
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/course/${validationCourse.id}`, {
+        method: 'POST', session: teacherSession, json: { title: 'ITest Quiz', questions: [] }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/course/${validationCourse.id}`, {
+        method: 'POST', session: teacherSession, json: { title: 'ITest Quiz', questions: [null] }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/course/${validationCourse.id}`, {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: 'ITest Quiz', questions: [{ question_text: 'Q', options: ['only one'], correct_option_index: 0 }] }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/course/${validationCourse.id}`, {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: 'ITest Quiz', questions: [{ question_text: '', options: ['a', 'b'], correct_option_index: 0 }] }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/course/${validationCourse.id}`, {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: 'ITest Quiz', questions: [{ question_text: 'Q', options: ['a', 'b'], correct_option_index: 2 }] }
+    }), 400);
+    await assertJsonError(api('/api/quizzes/course/abc', {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: 'ITest Quiz', questions: [{ question_text: 'Q', options: ['a', 'b'], correct_option_index: 0 }] }
+    }), 404);
+
+    const createdQuiz = await api(`/api/quizzes/course/${validationCourse.id}`, {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: 'ITest Validation Quiz', questions: [{ question_text: 'Q1', options: ['Yes', 'No'], correct_option_index: 0 }] }
+    });
+    assert.equal(createdQuiz.status, 201, JSON.stringify(createdQuiz.data));
+    const validationQuizId = createdQuiz.data.quizId;
+
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}`, {
+        method: 'PUT', session: teacherSession, json: {}
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}`, {
+        method: 'PUT', session: teacherSession, json: { title: '   ' }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}`, {
+        method: 'PUT', session: teacherSession, json: { description: 5 }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}`, {
+        method: 'PUT', session: teacherSession, json: { questions: [] }
+    }), 400);
+    await assertJsonError(api('/api/quizzes/abc', { session: teacherSession }), 404);
+
+    const quizForSubmit = await api(`/api/quizzes/${validationQuizId}`, { session: teacherSession });
+    assert.equal(quizForSubmit.status, 200, JSON.stringify(quizForSubmit.data));
+    const questionId = quizForSubmit.data.questions[0].id;
+
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}/submit`, {
+        method: 'POST', session: studentSession, json: {}
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}/submit`, {
+        method: 'POST', session: studentSession, json: { answers: [] }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}/submit`, {
+        method: 'POST', session: studentSession, json: { answers: {} }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}/submit`, {
+        method: 'POST', session: studentSession, json: { answers: { 999999: 1 } }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}/submit`, {
+        method: 'POST', session: studentSession, json: { answers: { [questionId]: 'abc' } }
+    }), 400);
+    await assertJsonError(api(`/api/quizzes/${validationQuizId}/submit`, {
+        method: 'POST', session: studentSession, json: { answers: { [questionId]: 999999999 } }
+    }), 400);
+
+    // Профіль і пароль
+    await assertJsonError(api('/api/users/profile', { method: 'PUT', session: studentSession, json: {} }), 400);
+    await assertJsonError(api('/api/users/profile', { method: 'PUT', session: studentSession, json: { name: '  ' } }), 400);
+    await assertJsonError(api('/api/users/profile', {
+        method: 'PUT', session: studentSession, json: { name: 'Valid Name', email: 'bad' }
+    }), 400);
+    await assertJsonError(api('/api/users/profile', {
+        method: 'PUT', session: studentSession, json: { email: 42 }
+    }), 400);
+    await assertJsonError(api('/api/users/my-submissions?courseId=abc', { session: studentSession }), 400);
+    await assertJsonError(api('/api/users/password', { method: 'PUT', session: studentSession, json: {} }), 400);
+    await assertJsonError(api('/api/users/password', {
+        method: 'PUT', session: studentSession, json: { currentPassword: PASSWORD, newPassword: 'short' }
+    }), 400);
+    await assertJsonError(api('/api/users/password', {
+        method: 'PUT', session: studentSession, json: { currentPassword: PASSWORD, newPassword: 'abcdefgh' }
+    }), 400);
+    await assertJsonError(api('/api/users/password', {
+        method: 'PUT', session: studentSession, json: { currentPassword: 'WrongPass1', newPassword: 'GoodPass123' }
+    }), 400);
+
+    // Адміністрування
+    await assertJsonError(api('/api/admin/users/abc/role', {
+        method: 'PUT', session: adminSession, json: { role: 'teacher' }
+    }), 404);
+    await assertJsonError(api(`/api/admin/users/${vStudent.id}/role`, {
+        method: 'PUT', session: adminSession, json: {}
+    }), 400);
+    await assertJsonError(api(`/api/admin/users/${vStudent.id}/role`, {
+        method: 'PUT', session: adminSession, json: { role: 'superadmin' }
+    }), 400);
+    await assertJsonError(api('/api/admin/users/abc', { method: 'DELETE', session: adminSession }), 404);
+    await assertJsonError(api('/api/admin/courses/abc', { method: 'DELETE', session: adminSession }), 404);
+
+    // Публічні маршрути
+    await assertJsonError(api('/api/public/courses/abc'), 404);
+    await assertJsonError(api('/api/public/certificates/!bad!'), 404);
+});
+
+test('T4.1: errorHandler мапит SQL-помилки, приховує деталі та не логує секрети', async () => {
+    const express = require('express');
+    const { errorHandler } = require('../middlewares/errorHandler');
+    const testApp = express();
+    testApp.get('/db/:code', (req, res, next) => {
+        const error = new Error(`db failure ${req.query.token || ''}`);
+        error.code = req.params.code;
+        next(error);
+    });
+    testApp.get('/boom', (req, res, next) => {
+        next(new Error('super-secret-password from body'));
+    });
+    testApp.use(errorHandler);
+
+    const testServer = testApp.listen(0, '127.0.0.1');
+    await new Promise((resolve, reject) => {
+        testServer.once('listening', resolve);
+        testServer.once('error', reject);
+    });
+    const testBase = `http://127.0.0.1:${testServer.address().port}`;
+    const originalError = console.error;
+    const logs = [];
+    console.error = (...args) => {
+        logs.push(args.map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' '));
+    };
+
+    try {
+        const expectations = [
+            ['23505', 409, /вже існує/i],
+            ['23503', 400, /Повʼязаний запис/i],
+            ['23514', 400, /вимогам/i],
+            ['23502', 400, /вимогам/i],
+            ['22P02', 400, /формат/i],
+            ['22001', 400, /формат/i]
+        ];
+        for (const [code, status, pattern] of expectations) {
+            const response = await fetch(`${testBase}/db/${code}?token=query-secret-value`);
+            assert.equal(response.status, status, `SQL code ${code}`);
+            const body = await response.json();
+            assert.match(body.error, pattern);
+            assert.equal(JSON.stringify(body).includes('query-secret-value'), false);
+        }
+
+        const boom = await fetch(`${testBase}/boom?token=query-secret-value`);
+        assert.equal(boom.status, 500);
+        const boomBody = await boom.json();
+        assert.equal(boomBody.error, 'Внутрішня помилка сервера.');
+        assert.equal(JSON.stringify(boomBody).includes('super-secret-password'), false);
+        assert.equal(JSON.stringify(boomBody).includes('query-secret-value'), false);
+
+        const logText = logs.join('\n');
+        assert.match(logText, /Unhandled server error/);
+        assert.match(logText, /"path":"\/boom"/);
+        assert.equal(logText.includes('super-secret-password'), false);
+        assert.equal(logText.includes('query-secret-value'), false);
+        assert.equal(logText.includes('db failure'), false);
+    } finally {
+        console.error = originalError;
+        testServer.closeAllConnections?.();
+        await new Promise((resolve) => testServer.close(resolve));
+    }
+});
+
+test('T4.1: перевірка env і відмова старту з небезпечною production-конфігурацією', async () => {
+    const { validateEnv, buildConfig } = require('../config/env');
+    const { spawnSync } = require('child_process');
+    const apiDir = path.join(__dirname, '..');
+
+    const devErrors = validateEnv({});
+    assert.ok(devErrors.some((error) => /JWT_SECRET is not defined/.test(error)));
+    assert.ok(devErrors.some((error) => /DATABASE_URL is not defined/.test(error)));
+
+    assert.deepEqual(validateEnv({ NODE_ENV: 'test' }), []);
+
+    const prodErrors = validateEnv({
+        NODE_ENV: 'production',
+        DATABASE_URL: 'postgres://user:pass@localhost:5432/edu',
+        JWT_SECRET: 'secretkey',
+        CORS_ORIGINS: 'https://edu.example'
+    });
+    assert.ok(prodErrors.some((error) => /unsafe default/.test(error)));
+    assert.ok(prodErrors.some((error) => /at least 32/.test(error)));
+
+    const missingCors = validateEnv({
+        NODE_ENV: 'production',
+        DATABASE_URL: 'postgres://user:pass@localhost:5432/edu',
+        JWT_SECRET: 'a'.repeat(40)
+    });
+    assert.ok(missingCors.some((error) => /CORS_ORIGINS is required/.test(error)));
+
+    const testConfig = buildConfig({ NODE_ENV: 'test' });
+    assert.deepEqual(testConfig.errors, []);
+    assert.equal(testConfig.config.jwtSecret, 'test-jwt-secret');
+    assert.ok(testConfig.config.corsOrigins.includes('http://localhost:5173'));
+    assert.equal(testConfig.config.trustProxy, 1);
+
+    const customConfig = buildConfig({
+        NODE_ENV: 'development',
+        DATABASE_URL: 'postgres://user:pass@localhost:5432/edu',
+        JWT_SECRET: 'dev-secret-value',
+        CORS_ORIGINS: 'https://a.example, https://b.example',
+        TRUST_PROXY: 'false'
+    });
+    assert.deepEqual(customConfig.errors, []);
+    assert.deepEqual(customConfig.config.corsOrigins, ['https://a.example', 'https://b.example']);
+    assert.equal(customConfig.config.trustProxy, false);
+    assert.equal(buildConfig({ TRUST_PROXY: '2' }).config.trustProxy, 2);
+    assert.equal(buildConfig({ TRUST_PROXY: '0' }).config.trustProxy, false);
+    assert.equal(buildConfig({ TRUST_PROXY: 'true' }).config.trustProxy, 1);
+    assert.equal(buildConfig({ TRUST_PROXY: '' }).config.trustProxy, 1);
+
+    const runEnvProbe = (overrides) => spawnSync(
+        process.execPath,
+        ['-e', "require('./config/env')"],
+        {
+            cwd: apiDir,
+            env: {
+                ...process.env,
+                NODE_ENV: 'production',
+                DATABASE_URL: 'postgres://u:p@localhost:5432/edu',
+                ...overrides
+            },
+            encoding: 'utf8'
+        }
+    );
+
+    const refusedUnsafe = runEnvProbe({
+        JWT_SECRET: 'secretkey',
+        CORS_ORIGINS: 'https://edu.example'
+    });
+    assert.equal(refusedUnsafe.status, 1);
+    assert.match(refusedUnsafe.stderr, /FATAL ERROR/);
+    assert.match(refusedUnsafe.stderr, /JWT_SECRET/);
+    assert.equal(refusedUnsafe.stderr.includes('secretkey'), false);
+
+    const refusedCors = runEnvProbe({
+        JWT_SECRET: 'a'.repeat(40),
+        CORS_ORIGINS: ''
+    });
+    assert.equal(refusedCors.status, 1);
+    assert.match(refusedCors.stderr, /CORS_ORIGINS/);
+
+    const refusedMissingSecret = runEnvProbe({
+        JWT_SECRET: '   ',
+        CORS_ORIGINS: 'https://edu.example'
+    });
+    assert.equal(refusedMissingSecret.status, 1);
+    assert.match(refusedMissingSecret.stderr, /JWT_SECRET is not defined/);
+
+    const safeProduction = runEnvProbe({
+        JWT_SECRET: 'a'.repeat(48),
+        CORS_ORIGINS: 'https://edu.example'
+    });
+    assert.equal(safeProduction.status, 0, safeProduction.stderr);
 });

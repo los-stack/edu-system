@@ -40,6 +40,8 @@ function main() {
     'NODE_ENV=development',
     'LOCAL_UPLOADS=true',
     'FRONTEND_URL=http://localhost:5173',
+    'CORS_ORIGINS=http://localhost:5173',
+    'TRUST_PROXY=1',
     '',
     '# SMTP (необов’язково). Без SMTP у development листи не надсилаються,',
     '# а dev-посилання повертаються у відповіді API.',

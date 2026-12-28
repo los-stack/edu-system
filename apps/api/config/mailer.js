@@ -4,8 +4,9 @@
  * SMTP-транспорт для email-сповіщень і службових листів.
  *
  * Якщо SMTP_HOST задано — використовується реальний SMTP через nodemailer.
- * Якщо ні — лист не надсилається: у development текст листа виводиться в лог,
- * у production пишеться попередження. Помилки транспорту не валять основну дію.
+ * Якщо ні — лист не надсилається: у development у лог виводиться лише
+ * одержувач і тема (без тексту листа), у production пишеться попередження.
+ * Помилки транспорту не валять основну дію.
  */
 
 const nodemailer = require('nodemailer');
@@ -92,7 +93,7 @@ async function sendMail({ to, subject, text, html }) {
             if (isProduction()) {
                 console.warn('[mail] SMTP не налаштовано — email-сповіщення пропущено.');
             } else {
-                console.log(`[mail:dev] SMTP не налаштовано — лист для ${to} не надіслано. Тема: ${subject}${text ? `\n${text}` : ''}`);
+                console.log(`[mail:dev] SMTP не налаштовано — лист для ${to} не надіслано. Тема: ${subject}`);
             }
         }
         return { sent: false, skipped: true, reason: 'smtp_not_configured' };
@@ -102,7 +103,7 @@ async function sendMail({ to, subject, text, html }) {
         const info = await getTransport().sendMail(message);
         return { sent: true, messageId: info && info.messageId };
     } catch (error) {
-        console.error(`[mail] Не вдалося надіслати лист на ${to}: ${error.message}`);
+        console.error(`[mail] Не вдалося надіслати лист: ${error.message}`);
         return { sent: false, error: error.message };
     }
 }

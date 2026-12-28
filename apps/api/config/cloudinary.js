@@ -1,5 +1,4 @@
-require('dotenv').config();
-
+﻿const env = require('./env');
 const cloudinary = require('cloudinary').v2;
 const { CloudinaryStorage } = require('multer-storage-cloudinary');
 const multer = require('multer');
@@ -17,10 +16,11 @@ const hasPartialCloudinaryCredentials = cloudinaryCredentials.some(Boolean);
 const useLocalUploads = process.env.LOCAL_UPLOADS === 'true';
 const usingLocalUploads = !hasCloudinaryCredentials
     && useLocalUploads
-    && process.env.NODE_ENV !== 'production';
+    && !env.isProduction;
 
 const uploadsDirectory = path.join(__dirname, '..', 'uploads');
 const AVATAR_MAX_SIZE_BYTES = 2 * 1024 * 1024;
+const ASSIGNMENT_MAX_SIZE_BYTES = 10 * 1024 * 1024;
 const AVATAR_ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const AVATAR_ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'];
 
@@ -54,7 +54,7 @@ if (hasCloudinaryCredentials) {
         params: async (req) => ({
             folder: 'eplatform_avatars',
             resource_type: 'image',
-            public_id: `avatar_${req.user ? req.user.id : 'user'}_${Date.now()}_${randomUUID()}`
+            public_id: 'avatar_' + (req.user ? req.user.id : 'user') + '_' + Date.now() + '_' + randomUUID()
         })
     });
 } else if (usingLocalUploads) {
@@ -63,7 +63,7 @@ if (hasCloudinaryCredentials) {
     storage = multer.diskStorage({
         destination: uploadsDirectory,
         filename: (req, file, callback) => {
-            callback(null, `${Date.now()}-${randomUUID()}${path.extname(file.originalname).toLowerCase()}`);
+            callback(null, Date.now() + '-' + randomUUID() + path.extname(file.originalname).toLowerCase());
         }
     });
 
@@ -71,7 +71,7 @@ if (hasCloudinaryCredentials) {
         destination: uploadsDirectory,
         filename: (req, file, callback) => {
             const extension = path.extname(file.originalname).toLowerCase();
-            callback(null, `avatar-${req.user ? req.user.id : 'user'}-${Date.now()}-${randomUUID()}${extension}`);
+            callback(null, 'avatar-' + (req.user ? req.user.id : 'user') + '-' + Date.now() + '-' + randomUUID() + extension);
         }
     });
 } else {
@@ -83,7 +83,7 @@ if (hasCloudinaryCredentials) {
 
 const upload = multer({
     storage,
-    limits: { fileSize: 10 * 1024 * 1024 }
+    limits: { fileSize: ASSIGNMENT_MAX_SIZE_BYTES }
 });
 
 function avatarFileFilter(req, file, callback) {
@@ -109,7 +109,7 @@ function wrapSingle(multerInstance, fieldName) {
     return (req, res, next) => {
         multerInstance.single(fieldName)(req, res, (error) => {
             if (!error && usingLocalUploads && req.file) {
-                req.file.path = `/uploads/${req.file.filename}`;
+                req.file.path = '/uploads/' + req.file.filename;
             }
             next(error);
         });
@@ -123,6 +123,37 @@ const uploadCloud = {
 const uploadAvatar = {
     single: (fieldName = 'avatar') => wrapSingle(avatarUpload, fieldName)
 };
+
+function uploadAssignmentFile(req, res, next) {
+    uploadCloud.single('file')(req, res, (err) => {
+        if (!err) return next();
+        if (err.code === 'LIMIT_FILE_SIZE') {
+            return res.status(400).json({ error: 'Файл занадто великий. Максимальний розмір: 10 МБ.' });
+        }
+        if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+            return res.status(400).json({ error: 'Непередбачене поле файлу. Використовуйте поле "file".' });
+        }
+        console.error('Помилка завантаження файлу:', err.message);
+        return res.status(400).json({ error: 'Помилка при завантаженні файлу.' });
+    });
+}
+
+function uploadAvatarFile(req, res, next) {
+    uploadAvatar.single('avatar')(req, res, (err) => {
+        if (!err) return next();
+        if (err.code === 'LIMIT_FILE_SIZE') {
+            return res.status(400).json({ error: 'Зображення занадто велике. Максимальний розмір: 2 МБ.' });
+        }
+        if (err.code === 'INVALID_AVATAR_TYPE') {
+            return res.status(400).json({ error: err.message });
+        }
+        if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+            return res.status(400).json({ error: 'Некоректне поле файлу. Використовуйте поле "avatar".' });
+        }
+        console.error('Помилка завантаження аватара:', err.message);
+        return res.status(400).json({ error: 'Помилка при завантаженні аватара.' });
+    });
+}
 
 function extractCloudinaryPublicId(fileUrl) {
     try {
@@ -183,6 +214,9 @@ module.exports = {
     cloudinary,
     uploadCloud,
     uploadAvatar,
+    uploadAssignmentFile,
+    uploadAvatarFile,
     deleteStoredFile,
-    AVATAR_MAX_SIZE_BYTES
+    AVATAR_MAX_SIZE_BYTES,
+    ASSIGNMENT_MAX_SIZE_BYTES
 };
