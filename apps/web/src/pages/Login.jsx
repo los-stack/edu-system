@@ -30,7 +30,7 @@ function Login() {
 
     return (
         <section className="auth-layout" aria-labelledby="login-heading">
-            <aside className="auth-aside auth-aside-login">
+            <div className="auth-aside auth-aside-login">
                 <div className="auth-aside-content">
                     <div className="app-brand-mark" aria-hidden="true">e</div>
                     <span className="ui-eyebrow text-white/70">НЕ ПРОСТО НАВЧАННЯ</span>
@@ -38,7 +38,7 @@ function Login() {
                     <p>Твоя наступна велика ідея починається з одного заняття.</p>
                 </div>
                 <div className="auth-aside-note">EPLATFORM <span>—</span> РОЗПОЧНИ ЗАРАЗ</div>
-            </aside>
+            </div>
 
             <div className="auth-form-panel">
                 <div className="auth-form-content">
@@ -62,7 +62,8 @@ function Login() {
                                 value={email}
                                 onChange={(e) => setEmail(e.target.value)}
                                 required
-                                className="ui-input"
+                                disabled={isLoading}
+                                className="ui-input disabled:opacity-60"
                                 placeholder="name@example.com"
                             />
                         </div>
@@ -80,11 +81,12 @@ function Login() {
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
                                 required
-                                className="ui-input"
+                                disabled={isLoading}
+                                className="ui-input disabled:opacity-60"
                                 placeholder="Введіть пароль"
                             />
                         </div>
-                        <button type="submit" disabled={isLoading} className="ui-button-primary mt-1 w-full">
+                        <button type="submit" disabled={isLoading} className="ui-button-primary mt-1 w-full disabled:opacity-60 disabled:cursor-not-allowed">
                             {isLoading ? 'Вхід...' : 'Увійти до акаунту'}
                         </button>
                     </form>

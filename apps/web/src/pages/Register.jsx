@@ -37,7 +37,7 @@ function Register() {
 
     return (
         <section className="auth-layout" aria-labelledby="register-heading">
-            <aside className="auth-aside auth-aside-register">
+            <div className="auth-aside auth-aside-register">
                 <div className="auth-aside-content">
                     <div className="app-brand-mark" aria-hidden="true">e</div>
                     <span className="ui-eyebrow text-white/70">ТВОЯ ІСТОРІЯ ПОЧИНАЄТЬСЯ</span>
@@ -45,7 +45,7 @@ function Register() {
                     <p>Збирай навички, проходь власний маршрут і помічай, як далеко ти вже зайшов.</p>
                 </div>
                 <div className="auth-aside-note">EPLATFORM <span>—</span> ТВІЙ МАРШРУТ</div>
-            </aside>
+            </div>
 
             <div className="auth-form-panel">
                 <div className="auth-form-content">
@@ -102,7 +102,8 @@ function Register() {
                                         value={name}
                                         onChange={(e) => setName(e.target.value)}
                                         required
-                                        className="ui-input"
+                                        disabled={isLoading}
+                                        className="ui-input disabled:opacity-60"
                                         placeholder="Іван Іванов"
                                     />
                                 </div>
@@ -115,7 +116,8 @@ function Register() {
                                         value={email}
                                         onChange={(e) => setEmail(e.target.value)}
                                         required
-                                        className="ui-input"
+                                        disabled={isLoading}
+                                        className="ui-input disabled:opacity-60"
                                         placeholder="name@example.com"
                                     />
                                 </div>
@@ -131,7 +133,8 @@ function Register() {
                                         minLength="6"
                                         pattern="(?=.*\d).{6,}"
                                         title="Мінімум 6 символів і хоча б одна цифра"
-                                        className="ui-input"
+                                        disabled={isLoading}
+                                        className="ui-input disabled:opacity-60"
                                         placeholder="Мінімум 6 символів і одна цифра"
                                     />
                                 </div>
@@ -141,13 +144,14 @@ function Register() {
                                         id="register-role"
                                         value={role}
                                         onChange={(e) => setRole(e.target.value)}
-                                        className="ui-input"
+                                        disabled={isLoading}
+                                        className="ui-input disabled:opacity-60"
                                     >
                                         <option value="student">Студент</option>
                                         <option value="teacher">Викладач</option>
                                     </select>
                                 </div>
-                                <button type="submit" disabled={isLoading} className="ui-button-primary mt-1 w-full">
+                                <button type="submit" disabled={isLoading} className="ui-button-primary mt-1 w-full disabled:opacity-60 disabled:cursor-not-allowed">
                                     {isLoading ? 'Створюємо акаунт...' : 'Створити акаунт'}
                                 </button>
                             </form>

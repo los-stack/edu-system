@@ -1,4 +1,5 @@
 const APP_TIME_ZONE = 'Europe/Kyiv';
+const APP_LOCALE = 'uk-UA';
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 function parseDateOnly(value) {
@@ -89,9 +90,51 @@ export function formatDateOnly(value) {
   const parts = parseDateOnly(value);
   if (!parts) return '';
 
-  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).toLocaleDateString('uk-UA', {
+  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).toLocaleDateString(APP_LOCALE, {
     timeZone: 'UTC'
   });
+}
+
+export function formatDateTime(value, options = {}, fallback = '') {
+  if (!value) return fallback;
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return fallback;
+
+  return new Intl.DateTimeFormat(APP_LOCALE, {
+    timeZone: APP_TIME_ZONE,
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    ...options
+  }).format(date);
+}
+
+export function formatDate(value, options = {}, fallback = '') {
+  if (!value) return fallback;
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return fallback;
+
+  return new Intl.DateTimeFormat(APP_LOCALE, {
+    timeZone: APP_TIME_ZONE,
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric',
+    ...options
+  }).format(date);
+}
+
+export function formatTime(value, fallback = '') {
+  return formatDateTime(value, { day: undefined, month: undefined, hour: '2-digit', minute: '2-digit' }, fallback);
+}
+
+export function formatDeadlineCountdown(info) {
+  if (!info?.hasDeadline) return '';
+  if (info.isOverdue) return 'Прострочено';
+  if (info.daysLeft === 0) return 'Сьогодні';
+  if (info.daysLeft === 1) return '1 день';
+  if (info.daysLeft >= 2 && info.daysLeft <= 4) return `${info.daysLeft} дні`;
+  return `${info.daysLeft} днів`;
 }
 
 export function getDeadlineInfo(dueDate, now = new Date(), timeZone = APP_TIME_ZONE) {

@@ -73,8 +73,8 @@ function VerifyEmail() {
                     <p>Перевіряємо ваше посилання.</p>
 
                     {effectiveStatus === 'loading' && (
-                        <div className="flex items-center gap-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-4 py-3 text-sm font-medium text-zinc-600 dark:text-zinc-300">
-                            <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-600"></div>
+                        <div role="status" aria-live="polite" className="flex items-center gap-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-4 py-3 text-sm font-medium text-zinc-600 dark:text-zinc-300">
+                            <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-600" aria-hidden="true"></div>
                             Підтверджуємо email...
                         </div>
                     )}

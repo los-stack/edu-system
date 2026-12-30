@@ -1,13 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import axios from 'axios';
-
-function formatDate(value) {
-    if (!value) return '—';
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return '—';
-    return date.toLocaleDateString('uk-UA', { day: '2-digit', month: 'long', year: 'numeric' });
-}
+import { formatDate } from '../utils/date';
 
 function VerifyCertificate() {
     const { code: codeParam } = useParams();
@@ -98,8 +92,8 @@ function VerifyCertificate() {
 
                 <div className="lg:col-span-7">
                     {isLoading && (
-                        <div className="page-surface p-8 flex items-center gap-3 text-sm font-medium text-zinc-500 dark:text-zinc-400">
-                            <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-600"></div>
+                        <div role="status" aria-live="polite" className="page-surface p-8 flex items-center gap-3 text-sm font-medium text-zinc-500 dark:text-zinc-400">
+                            <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-600" aria-hidden="true"></div>
                             Перевіряємо сертифікат...
                         </div>
                     )}
@@ -121,26 +115,26 @@ function VerifyCertificate() {
                             </div>
 
                             <dl className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-                                <div>
+                                <div className="min-w-0">
                                     <dt className="text-[11px] font-black uppercase tracking-widest text-zinc-400 mb-1">Власник</dt>
-                                    <dd className="text-base font-bold text-zinc-900 dark:text-white">{certificate.student_name}</dd>
+                                    <dd className="text-base font-bold text-zinc-900 dark:text-white break-words">{certificate.student_name}</dd>
                                 </div>
-                                <div>
+                                <div className="min-w-0">
                                     <dt className="text-[11px] font-black uppercase tracking-widest text-zinc-400 mb-1">Курс</dt>
-                                    <dd className="text-base font-bold text-zinc-900 dark:text-white">{certificate.course_title}</dd>
+                                    <dd className="text-base font-bold text-zinc-900 dark:text-white break-words">{certificate.course_title}</dd>
                                 </div>
-                                <div>
+                                <div className="min-w-0">
                                     <dt className="text-[11px] font-black uppercase tracking-widest text-zinc-400 mb-1">Код</dt>
                                     <dd className="text-sm font-mono font-bold text-zinc-700 dark:text-zinc-200 break-all">{certificate.code}</dd>
                                 </div>
                                 <div>
                                     <dt className="text-[11px] font-black uppercase tracking-widest text-zinc-400 mb-1">Дата видачі</dt>
-                                    <dd className="text-sm font-bold text-zinc-700 dark:text-zinc-200">{formatDate(certificate.issued_at)}</dd>
+                                    <dd className="text-sm font-bold text-zinc-700 dark:text-zinc-200">{formatDate(certificate.issued_at, {}, '—')}</dd>
                                 </div>
                                 {certificate.status === 'revoked' && (
                                     <div className="sm:col-span-2">
-                                        <dt className="text-[11px] font-black uppercase tracking-widest text-red-500 mb-1">Анульовано</dt>
-                                        <dd className="text-sm font-bold text-red-600 dark:text-red-400">{formatDate(certificate.revoked_at)}</dd>
+                                        <dt className="text-[11px] font-black uppercase tracking-widest text-red-600 dark:text-red-400 mb-1">Анульовано</dt>
+                                        <dd className="text-sm font-bold text-red-600 dark:text-red-400">{formatDate(certificate.revoked_at, {}, '—')}</dd>
                                     </div>
                                 )}
                             </dl>

@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import { formatDate } from '../utils/date';
 
 function Certificates() {
     const [searchParams] = useSearchParams();
@@ -11,24 +12,27 @@ function Certificates() {
     const [error, setError] = useState('');
     const [downloadingId, setDownloadingId] = useState(null);
 
-    const fetchCertificates = async () => {
+    const fetchCertificates = useCallback(async () => {
         const response = await axios.get('/api/users/my-certificates');
         setCertificates(Array.isArray(response.data) ? response.data : []);
-    };
+    }, []);
+
+    const loadCertificates = useCallback(async () => {
+        setIsLoading(true);
+        setError('');
+        try {
+            await fetchCertificates();
+        } catch (err) {
+            console.error(err);
+            setError(err.response?.data?.error || 'Не вдалося завантажити сертифікати.');
+        } finally {
+            setIsLoading(false);
+        }
+    }, [fetchCertificates]);
 
     useEffect(() => {
-        const load = async () => {
-            try {
-                await fetchCertificates();
-            } catch (err) {
-                console.error(err);
-                setError(err.response?.data?.error || 'Не вдалося завантажити сертифікати.');
-            } finally {
-                setIsLoading(false);
-            }
-        };
-        load();
-    }, []);
+        loadCertificates();
+    }, [loadCertificates]);
 
     const handleDownload = async (certificate) => {
         setDownloadingId(certificate.id);
@@ -39,14 +43,23 @@ function Certificates() {
             });
             const url = window.URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' }));
             const link = document.createElement('a');
+            const safeTitle = String(certificate.course_title || 'курс')
+                .replace(/[\\/:*?"<>|]+/g, '')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 80) || 'курс';
             link.href = url;
-            link.setAttribute('download', `Сертифікат_${certificate.course_title}.pdf`);
+            link.setAttribute('download', `Сертифікат_${safeTitle}.pdf`);
             document.body.appendChild(link);
             link.click();
             link.parentNode.removeChild(link);
             window.URL.revokeObjectURL(url);
             toast.success('Сертифікат завантажено!', { id: loadingToast });
-            await fetchCertificates();
+            try {
+                await fetchCertificates();
+            } catch (refreshErr) {
+                console.error(refreshErr);
+            }
         } catch (err) {
             const message = err.response?.data?.error || 'Помилка генерації сертифіката';
             toast.error(message, { id: loadingToast });
@@ -56,7 +69,7 @@ function Certificates() {
     };
 
     if (isLoading) {
-        return <div className="flex justify-center items-center h-72"><div className="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-600"></div></div>;
+        return <div role="status" aria-label="Завантаження сертифікатів" className="flex justify-center items-center h-72"><div className="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-600"></div></div>;
     }
 
     const highlightedMissing = Boolean(highlightedCode)
@@ -67,7 +80,7 @@ function Certificates() {
             <div className="page-banner p-7 sm:p-10 mb-8 flex flex-col lg:flex-row justify-between items-start lg:items-end gap-6">
                 <div className="relative z-10 max-w-2xl">
                     <Link to="/dashboard" className="inline-flex items-center gap-2 text-sm font-bold text-blue-600 dark:text-blue-400 mb-6 hover:gap-3 transition-all">
-                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
                         Назад до панелі
                     </Link>
                     <h1 className="mb-3">Мої сертифікати</h1>
@@ -81,8 +94,9 @@ function Certificates() {
             </div>
 
             {error && (
-                <div role="alert" className="mb-6 rounded-2xl border border-red-200 bg-red-50 px-5 py-4 text-sm font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
-                    {error}
+                <div role="alert" className="mb-6 rounded-2xl border border-red-200 bg-red-50 px-5 py-4 text-sm font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <span>{error}</span>
+                    <button type="button" onClick={loadCertificates} className="ui-button-secondary shrink-0">Спробувати ще раз</button>
                 </div>
             )}
 
@@ -93,12 +107,14 @@ function Certificates() {
             )}
 
             {certificates.length === 0 ? (
-                <div className="app-empty-state text-center py-20">
-                    <h3 className="text-xl font-bold text-zinc-900 dark:text-white mb-2">Сертифікатів поки немає</h3>
-                    <p className="text-zinc-500 dark:text-zinc-400 font-medium">
-                        Завершіть курс і завантажте сертифікат на сторінці курсу — він з’явиться тут.
-                    </p>
-                </div>
+                !error && (
+                    <div className="app-empty-state text-center py-20">
+                        <h3 className="text-xl font-bold text-zinc-900 dark:text-white mb-2">Сертифікатів поки немає</h3>
+                        <p className="text-zinc-500 dark:text-zinc-400 font-medium">
+                            Завершіть курс і завантажте сертифікат на сторінці курсу — він з’явиться тут.
+                        </p>
+                    </div>
+                )
             ) : (
                 <div className="grid grid-cols-1 gap-5">
                     {certificates.map((cert) => {
@@ -121,10 +137,10 @@ function Certificates() {
                                             </span>
                                         )}
                                     </div>
-                                    <h2 className="text-xl font-black text-zinc-900 dark:text-white tracking-tight wrap-break-word">{cert.course_title}</h2>
+                                    <h2 className="text-xl font-black text-zinc-900 dark:text-white tracking-tight break-words">{cert.course_title}</h2>
                                     <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">
-                                        Видано: {new Date(cert.issued_at).toLocaleDateString('uk-UA')}
-                                        {!isActive && cert.revoked_at && ` · Анульовано: ${new Date(cert.revoked_at).toLocaleDateString('uk-UA')}`}
+                                        Видано: {formatDate(cert.issued_at, {}, '—')}
+                                        {!isActive && cert.revoked_at && ` · Анульовано: ${formatDate(cert.revoked_at, {}, '—')}`}
                                     </p>
                                     <div className="flex flex-wrap items-center gap-3 mt-3">
                                         <span className="text-[11px] font-black uppercase tracking-widest text-zinc-400">Код:</span>

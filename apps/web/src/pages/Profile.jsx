@@ -22,15 +22,18 @@ function Profile() {
     const navigate = useNavigate();
     const [user, setUser] = useState(null);
     const [isLoading, setIsLoading] = useState(true);
+    const [loadError, setLoadError] = useState('');
 
     const [name, setName] = useState('');
     const [email, setEmail] = useState('');
     const [isSavingProfile, setIsSavingProfile] = useState(false);
+    const [profileError, setProfileError] = useState('');
 
     const [currentPassword, setCurrentPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
     const [isSavingPassword, setIsSavingPassword] = useState(false);
+    const [passwordError, setPasswordError] = useState('');
 
     const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
     const [isDeletingAvatar, setIsDeletingAvatar] = useState(false);
@@ -41,6 +44,8 @@ function Profile() {
 
     useEffect(() => {
         const fetchProfile = async () => {
+            setIsLoading(true);
+            setLoadError('');
             try {
                 const res = await axios.get('/api/users/profile');
                 setUser(res.data);
@@ -48,11 +53,14 @@ function Profile() {
                 setEmail(res.data.email);
                 persistStoredUser(res.data);
             } catch (error) {
-                toast.error('Не вдалося завантажити профіль');
                 if (error.response?.status === 401) {
                     localStorage.removeItem('user');
                     navigate('/');
+                    return;
                 }
+                const message = error.response?.data?.error || 'Не вдалося завантажити профіль';
+                setLoadError(message);
+                toast.error(message);
             } finally {
                 setIsLoading(false);
             }
@@ -63,6 +71,7 @@ function Profile() {
     const handleProfileUpdate = async (e) => {
         e.preventDefault();
         setIsSavingProfile(true);
+        setProfileError('');
         try {
             const res = await axios.put('/api/users/profile', { name, email });
             const updatedUser = res.data.user || res.data;
@@ -82,7 +91,9 @@ function Profile() {
             
             toast.success('Особисті дані успішно оновлено!');
         } catch (error) {
-            toast.error(error.response?.data?.error || 'Помилка при оновленні профілю');
+            const message = error.response?.data?.error || 'Помилка при оновленні профілю';
+            setProfileError(message);
+            toast.error(message);
         } finally {
             setIsSavingProfile(false);
         }
@@ -155,8 +166,11 @@ function Profile() {
 
     const handlePasswordUpdate = async (e) => {
         e.preventDefault();
+        setPasswordError('');
         if (newPassword !== confirmPassword) {
-            return toast.error('Нові паролі не співпадають');
+            const message = 'Нові паролі не співпадають';
+            setPasswordError(message);
+            return toast.error(message);
         }
         setIsSavingPassword(true);
         try {
@@ -166,14 +180,23 @@ function Profile() {
             setNewPassword('');
             setConfirmPassword('');
         } catch (error) {
-            toast.error(error.response?.data?.error || 'Помилка при зміні пароля');
+            const message = error.response?.data?.error || 'Помилка при зміні пароля';
+            setPasswordError(message);
+            toast.error(message);
         } finally {
             setIsSavingPassword(false);
         }
     };
 
-    if (isLoading) return <div className="flex justify-center items-center h-[60vh]"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div></div>;
-    if (!user) return null;
+    if (isLoading) return <div role="status" aria-label="Завантаження профілю" className="flex justify-center items-center h-[60vh]"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div></div>;
+    if (!user) {
+        return (
+            <div role="alert" className="max-w-lg mx-auto mt-16 p-6 rounded-3xl border border-red-200 dark:border-red-900/40 bg-red-50 dark:bg-red-950/20 text-center">
+                <p className="font-semibold text-red-700 dark:text-red-300 mb-4">{loadError || 'Не вдалося завантажити профіль.'}</p>
+                <button type="button" onClick={() => window.location.reload()} className="ui-button-secondary">Спробувати ще раз</button>
+            </div>
+        );
+    }
 
     return (
         <div className="w-full relative mt-2 pb-12">
@@ -181,7 +204,7 @@ function Profile() {
             <div className="page-banner p-7 sm:p-10 mb-8 flex flex-col md:flex-row justify-between items-start md:items-end gap-8">
                 <div className="relative z-10">
                     <Link to="/dashboard" className="inline-flex items-center gap-2 text-sm font-bold text-blue-600 dark:text-blue-400 mb-6 hover:gap-3 transition-all">
-                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
                         Назад до панелі
                     </Link>
                     <h1>Налаштування профілю</h1>
@@ -200,8 +223,8 @@ function Profile() {
                                 className="w-32 h-32 mx-auto rounded-full object-cover shadow-lg shadow-blue-600/20 mb-6 border-4 border-white dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800"
                             />
                         ) : (
-                            <div className="w-32 h-32 mx-auto rounded-full bg-blue-600 flex items-center justify-center text-white font-black text-4xl shadow-lg shadow-blue-600/20 mb-6 border-4 border-white dark:border-zinc-800">
-                                {user.name.charAt(0).toUpperCase()}
+                            <div className="w-32 h-32 mx-auto rounded-full bg-blue-600 flex items-center justify-center text-white font-black text-4xl shadow-lg shadow-blue-600/20 mb-6 border-4 border-white dark:border-zinc-800" aria-hidden="true">
+                                {(user.name || '?').charAt(0).toUpperCase()}
                             </div>
                         )}
 
@@ -211,13 +234,13 @@ function Profile() {
                                 id="avatar-upload"
                                 type="file"
                                 accept="image/jpeg,image/png,image/webp"
-                                className="hidden"
+                                className="peer sr-only"
                                 onChange={handleAvatarUpload}
                                 disabled={isUploadingAvatar || isDeletingAvatar}
                             />
                             <label
                                 htmlFor="avatar-upload"
-                                className={`cursor-pointer px-4 py-2 text-xs font-bold rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition-colors ${(isUploadingAvatar || isDeletingAvatar) ? 'opacity-50 pointer-events-none' : ''}`}
+                                className={`cursor-pointer px-4 py-2 text-xs font-bold rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-zinc-900 ${(isUploadingAvatar || isDeletingAvatar) ? 'opacity-50 pointer-events-none' : ''}`}
                             >
                                 {isUploadingAvatar ? 'Завантаження...' : user.avatar_url ? 'Змінити аватар' : 'Завантажити аватар'}
                             </label>
@@ -234,18 +257,18 @@ function Profile() {
                             <p className="text-[11px] text-zinc-400 font-medium">JPG, PNG або WebP · до 2 МБ</p>
                         </div>
 
-                        <h2 className="text-2xl font-bold text-zinc-900 dark:text-white mb-1">{user.name}</h2>
-                        <p className="text-zinc-500 dark:text-zinc-400 font-medium mb-3">{user.email}</p>
+                        <h2 className="text-2xl font-bold text-zinc-900 dark:text-white mb-1 break-words">{user.name || 'Користувач'}</h2>
+                        <p className="text-zinc-500 dark:text-zinc-400 font-medium mb-3 break-all">{user.email}</p>
                         <div className="mb-6 space-y-3">
                             {user.email_verified ? (
                                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-green-50 dark:bg-green-500/10 border border-green-200 dark:border-green-500/20 text-xs font-bold text-green-700 dark:text-green-400">
-                                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"></path></svg>
+                                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"></path></svg>
                                     Email підтверджено
                                 </span>
                             ) : (
                                 <>
                                     <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-xs font-bold text-amber-700 dark:text-amber-400">
-                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 9v2m0 4h.01"></path></svg>
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 9v2m0 4h.01"></path></svg>
                                         Email не підтверджено
                                     </span>
                                     <div>
@@ -284,9 +307,14 @@ function Profile() {
                             <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">Оновіть своє ім'я та контактну адресу.</p>
                         </div>
                         <form onSubmit={handleProfileUpdate} className="p-8 space-y-6">
+                            {profileError && (
+                                <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+                                    {profileError}
+                                </div>
+                            )}
                             {verificationNotice && (
                                 <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/30 dark:text-blue-300">
-                                    <p>
+                                    <p role="status">
                                         {verificationNotice.sent
                                             ? 'Email змінено. Ми надіслали лист для підтвердження нової адреси.'
                                             : 'Email змінено. Не вдалося надіслати лист підтвердження — скористайтеся кнопкою повторного надсилання ліворуч.'}
@@ -303,23 +331,29 @@ function Profile() {
                             )}
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                                 <div>
-                                    <label className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Повне ім'я</label>
-                                    <input 
-                                        type="text" 
-                                        value={name} 
-                                        onChange={(e) => setName(e.target.value)} 
-                                        required 
-                                        className="ui-input"
+                                    <label htmlFor="profile-name" className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Повне ім'я</label>
+                                    <input
+                                        id="profile-name"
+                                        type="text"
+                                        value={name}
+                                        onChange={(e) => setName(e.target.value)}
+                                        required
+                                        autoComplete="name"
+                                        disabled={isSavingProfile}
+                                        className="ui-input disabled:opacity-60"
                                     />
                                 </div>
                                 <div>
-                                    <label className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Email адреса</label>
-                                    <input 
-                                        type="email" 
-                                        value={email} 
-                                        onChange={(e) => setEmail(e.target.value)} 
-                                        required 
-                                        className="ui-input"
+                                    <label htmlFor="profile-email" className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Email адреса</label>
+                                    <input
+                                        id="profile-email"
+                                        type="email"
+                                        value={email}
+                                        onChange={(e) => setEmail(e.target.value)}
+                                        required
+                                        autoComplete="email"
+                                        disabled={isSavingProfile}
+                                        className="ui-input disabled:opacity-60"
                                     />
                                 </div>
                             </div>
@@ -341,41 +375,55 @@ function Profile() {
                             <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">Змініть свій пароль для доступу до системи.</p>
                         </div>
                         <form onSubmit={handlePasswordUpdate} className="p-8 space-y-6">
+                            {passwordError && (
+                                <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+                                    {passwordError}
+                                </div>
+                            )}
                             <div>
-                                <label className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Поточний пароль</label>
-                                <input 
-                                    type="password" 
-                                    value={currentPassword} 
-                                    onChange={(e) => setCurrentPassword(e.target.value)} 
-                                    required 
+                                <label htmlFor="current-password" className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Поточний пароль</label>
+                                <input
+                                    id="current-password"
+                                    type="password"
+                                    value={currentPassword}
+                                    onChange={(e) => setCurrentPassword(e.target.value)}
+                                    required
+                                    autoComplete="current-password"
                                     placeholder="Введіть старий пароль"
-                                    className="ui-input max-w-md"
+                                    disabled={isSavingPassword}
+                                    className="ui-input max-w-md disabled:opacity-60"
                                 />
                             </div>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
                                 <div>
-                                    <label className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Новий пароль</label>
-                                    <input 
-                                        type="password" 
-                                        value={newPassword} 
-                                        onChange={(e) => setNewPassword(e.target.value)} 
-                                        required 
+                                    <label htmlFor="new-password" className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Новий пароль</label>
+                                    <input
+                                        id="new-password"
+                                        type="password"
+                                        value={newPassword}
+                                        onChange={(e) => setNewPassword(e.target.value)}
+                                        required
                                         minLength="6"
                                         pattern="(?=.*\d).{6,}"
                                         title="Мінімум 6 символів і хоча б одна цифра"
+                                        autoComplete="new-password"
                                         placeholder="Мінімум 6 символів і одна цифра"
-                                        className="ui-input"
+                                        disabled={isSavingPassword}
+                                        className="ui-input disabled:opacity-60"
                                     />
                                 </div>
                                 <div>
-                                    <label className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Підтвердіть новий пароль</label>
-                                    <input 
-                                        type="password" 
-                                        value={confirmPassword} 
-                                        onChange={(e) => setConfirmPassword(e.target.value)} 
-                                        required 
+                                    <label htmlFor="confirm-password" className="block text-sm font-semibold text-zinc-700 dark:text-zinc-300 mb-2">Підтвердіть новий пароль</label>
+                                    <input
+                                        id="confirm-password"
+                                        type="password"
+                                        value={confirmPassword}
+                                        onChange={(e) => setConfirmPassword(e.target.value)}
+                                        required
+                                        autoComplete="new-password"
                                         placeholder="Повторіть новий пароль"
-                                        className="ui-input"
+                                        disabled={isSavingPassword}
+                                        className="ui-input disabled:opacity-60"
                                     />
                                 </div>
                             </div>

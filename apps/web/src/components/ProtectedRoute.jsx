@@ -2,8 +2,13 @@ import React from 'react';
 import { Navigate } from 'react-router-dom';
 
 const ProtectedRoute = ({ children, requiredRole }) => {
-    const userJson = localStorage.getItem('user');
-    const user = userJson ? JSON.parse(userJson) : null;
+    let user = null;
+    try {
+        const userJson = localStorage.getItem('user');
+        user = userJson ? JSON.parse(userJson) : null;
+    } catch {
+        user = null;
+    }
 
     if (!user) {
         return <Navigate to="/" replace />;

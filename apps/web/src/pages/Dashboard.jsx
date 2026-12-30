@@ -4,7 +4,7 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 import CourseFormModal from '../components/CourseFormModal';
 import ConfirmModal from '../components/ConfirmModal';
-import { getDeadlineInfo } from '../utils/date';
+import { formatDeadlineCountdown, getDeadlineInfo } from '../utils/date';
 
 function Dashboard() {
     const navigate = useNavigate();
@@ -20,6 +20,7 @@ function Dashboard() {
     const [progressMap, setProgressMap] = useState({});
     const [courseSearch, setCourseSearch] = useState('');
     const [courseFilter, setCourseFilter] = useState('all');
+    const [enrollingId, setEnrollingId] = useState(null);
 
     useEffect(() => {
         const fetchData = async () => {
@@ -67,16 +68,11 @@ function Dashboard() {
     }, [navigate]);
 
     const handleCreateCourse = async ({ title, description }) => {
-        try {
-            await axios.post('/api/courses', { title, description });
-            const coursesResponse = await axios.get('/api/courses');
-            setCourses(Array.isArray(coursesResponse.data) ? coursesResponse.data : []);
-            setIsCourseModalOpen(false);
-            toast.success('Курс успішно створено!');
-        // eslint-disable-next-line no-unused-vars
-        } catch (error) {
-            toast.error('Помилка при створенні курсу');
-        }
+        await axios.post('/api/courses', { title, description });
+        const coursesResponse = await axios.get('/api/courses');
+        setCourses(Array.isArray(coursesResponse.data) ? coursesResponse.data : []);
+        setIsCourseModalOpen(false);
+        toast.success('Курс успішно створено!');
     };
 
     const refreshCourses = async () => {
@@ -86,27 +82,19 @@ function Dashboard() {
 
     const handleUpdateCourse = async ({ title, description }) => {
         if (!editingCourse) return;
-        try {
-            await axios.put(`/api/courses/${editingCourse.id}`, { title, description });
-            await refreshCourses();
-            setIsCourseModalOpen(false);
-            setEditingCourse(null);
-            toast.success('Курс успішно оновлено!');
-        } catch (error) {
-            toast.error(error.response?.data?.error || 'Помилка при оновленні курсу');
-        }
+        await axios.put(`/api/courses/${editingCourse.id}`, { title, description });
+        await refreshCourses();
+        setIsCourseModalOpen(false);
+        setEditingCourse(null);
+        toast.success('Курс успішно оновлено!');
     };
 
     const handleDeleteCourse = async () => {
         if (!deletingCourse) return;
-        try {
-            await axios.delete(`/api/courses/${deletingCourse.id}`);
-            await refreshCourses();
-            setDeletingCourse(null);
-            toast.success('Курс успішно видалено');
-        } catch (error) {
-            toast.error(error.response?.data?.error || 'Помилка при видаленні курсу');
-        }
+        await axios.delete(`/api/courses/${deletingCourse.id}`);
+        await refreshCourses();
+        setDeletingCourse(null);
+        toast.success('Курс успішно видалено');
     };
 
     const openEditCourse = (course) => {
@@ -115,12 +103,16 @@ function Dashboard() {
     };
 
     const handleEnroll = async (courseId) => {
+        if (enrollingId !== null) return;
+        setEnrollingId(courseId);
         try {
             const response = await axios.post(`/api/courses/${courseId}/enroll`, {});
-            setEnrolledCourseIds(prev => [...prev, courseId]);
+            setEnrolledCourseIds(prev => (prev.includes(courseId) ? prev : [...prev, courseId]));
             toast.success(response.data.message || 'Ви успішно записалися!');
         } catch (error) {
             toast.error(error.response?.data?.error || 'Помилка при записі на курс');
+        } finally {
+            setEnrollingId(null);
         }
     };
 
@@ -129,7 +121,16 @@ function Dashboard() {
         return info.hasDeadline && !info.isOverdue && info.daysLeft <= 3;
     });
 
-    if (!user) return <div className="flex justify-center items-center h-64"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div></div>;
+    if (!user && error) {
+        return (
+            <div role="alert" className="max-w-lg mx-auto mt-16 p-6 rounded-3xl border border-red-200 dark:border-red-900/40 bg-red-50 dark:bg-red-950/20 text-center">
+                <p className="font-semibold text-red-700 dark:text-red-300 mb-4">{error}</p>
+                <button type="button" onClick={() => window.location.reload()} className="ui-button-secondary">Спробувати ще раз</button>
+            </div>
+        );
+    }
+
+    if (!user) return <div role="status" aria-label="Завантаження даних" className="flex justify-center items-center h-64"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div></div>;
 
     const myCourses = courses.filter(c => enrolledCourseIds.includes(c.id));
     const availableCourses = courses.filter(c => !enrolledCourseIds.includes(c.id));
@@ -161,7 +162,7 @@ function Dashboard() {
                         </span>
                     </div>
                     <h1>
-                        З поверненням, {user.name.split(' ')[0]}
+                        З поверненням, {(user.name || 'Користувач').split(' ')[0]}
                     </h1>
                     <p>
                         {user.role === 'student' 
@@ -179,41 +180,40 @@ function Dashboard() {
                 </div>
             </div>
 
-            {error && <div className="mb-6 p-4 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-2xl font-medium">{error}</div>}
+            {error && <div role="alert" className="mb-6 p-4 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-2xl font-medium">{error}</div>}
 
             {user.role === 'student' && (urgentDeadlines.length > 0 || deadlines.length > 0) && (
                 <div className="dashboard-deadlines grid grid-cols-1 lg:grid-cols-2 gap-6 mb-12">
                     {urgentDeadlines.length > 0 && (
                         <div className="p-8 bg-red-50/50 dark:bg-zinc-900 rounded-4xl border border-red-200 dark:border-red-900/30 flex flex-col justify-center shadow-md dark:shadow-none">
                             <div className="flex items-center gap-3 mb-2">
-                                <div className="w-10 h-10 rounded-full bg-red-100 dark:bg-red-500/20 flex items-center justify-center text-red-600 dark:text-red-400">
-                                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>
+                                <div className="w-10 h-10 rounded-full bg-red-100 dark:bg-red-500/20 flex items-center justify-center text-red-600 dark:text-red-400" aria-hidden="true">
+                                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth="2" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>
                                 </div>
-                                <h3 className="text-lg font-bold text-red-700 dark:text-red-400 tracking-tight">Термінові завдання</h3>
+                                <h2 className="text-lg font-bold text-red-700 dark:text-red-400 tracking-tight">Термінові завдання</h2>
                             </div>
                             <p className="text-sm font-medium text-red-600 dark:text-red-300 ml-13">У вас {urgentDeadlines.length} завдань, які "горять". Не відкладайте!</p>
                         </div>
                     )}
                     {deadlines.length > 0 && (
                         <div className="p-8 bg-white dark:bg-zinc-900 rounded-4xl border border-zinc-200 dark:border-zinc-800 shadow-md dark:shadow-none">
-                            <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100 mb-4 flex items-center gap-2 uppercase tracking-wider">
+                            <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-100 mb-4 flex items-center gap-2 uppercase tracking-wider">
                                 <span className="w-2 h-2 rounded-full bg-blue-600"></span>
                                 Наближаються дедлайни
-                            </h3>
+                            </h2>
                             <div className="space-y-3 max-h-35 overflow-y-auto custom-scrollbar pr-2">
                                 {deadlines.map(d => {
                                     const deadlineInfo = getDeadlineInfo(d.due_date);
-                                    const daysLeft = deadlineInfo.daysLeft ?? 0;
-                                    const isUrgent = !deadlineInfo.isOverdue && daysLeft <= 3;
+                                    const isUrgent = deadlineInfo.isOverdue || (!deadlineInfo.isOverdue && deadlineInfo.daysLeft <= 3);
                                     return (
-                                        <div key={d.id} className="flex justify-between items-center">
-                                            <div className="truncate pr-4">
-                                                <p className={`text-sm font-semibold truncate ${isUrgent ? 'text-red-600 dark:text-red-400' : 'text-zinc-900 dark:text-zinc-200'}`}>{d.title}</p>
-                                                <p className="text-xs text-zinc-500 dark:text-zinc-500 truncate mt-0.5">{d.course_title}</p>
+                                        <div key={d.id} className="flex justify-between items-center gap-3">
+                                            <div className="min-w-0 flex-1">
+                                                <p title={d.title} className={`text-sm font-semibold truncate ${isUrgent ? 'text-red-600 dark:text-red-400' : 'text-zinc-900 dark:text-zinc-200'}`}>{d.title}</p>
+                                                <p title={d.course_title} className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-0.5">{d.course_title}</p>
                                             </div>
                                             <div className="shrink-0 text-right">
                                                 <span className={`px-2.5 py-1 rounded-lg text-xs font-bold ${isUrgent ? 'bg-red-50 text-red-700 dark:bg-red-500/10 dark:text-red-400' : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'}`}>
-                                                    {daysLeft} {daysLeft === 1 ? 'день' : [2,3,4].includes(daysLeft) ? 'дні' : 'днів'}
+                                                    {formatDeadlineCountdown(deadlineInfo)}
                                                 </span>
                                             </div>
                                         </div>
@@ -283,7 +283,7 @@ function Dashboard() {
             {displayCourses.length === 0 ? (
                 <div className="app-empty-state text-center py-20">
                     <div className="w-16 h-16 mx-auto bg-zinc-50 dark:bg-zinc-800 rounded-full flex items-center justify-center mb-4">
-                        <svg className="w-8 h-8 text-zinc-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6"></path></svg>
+                        <svg className="w-8 h-8 text-zinc-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6"></path></svg>
                     </div>
                     <p className="text-zinc-500 dark:text-zinc-400 font-medium">Курсів поки немає. Вони з'являться тут згодом.</p>
                 </div>
@@ -316,7 +316,7 @@ function Dashboard() {
                         const isEnrolled = enrolledCourseIds.includes(course.id);
                         const courseProgress = progressMap[course.id];
                         const showProgress = user.role === 'student' && isEnrolled && courseProgress;
-                        const progressPercentage = showProgress ? courseProgress.percentage : 0;
+                        const progressPercentage = showProgress ? Math.min(100, Math.max(0, Number(courseProgress.percentage) || 0)) : 0;
                         const canManageCourse = user.role === 'admin'
                             || (user.role === 'teacher' && course.teacher_id === user.id);
 
@@ -330,12 +330,12 @@ function Dashboard() {
 
                                 <div className="p-6 sm:p-8 flex-1 flex flex-col">
                                     <div className="flex justify-between items-start mb-4 gap-4">
-                                        <div className="inline-flex items-center gap-3">
-                                            <div className="w-8 h-8 rounded-full bg-zinc-100 dark:bg-zinc-800 flex items-center justify-center text-xs font-bold text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700">
-                                                {course.teacher_name.charAt(0)}
+                                        <div className="inline-flex items-center gap-3 min-w-0">
+                                            <div className="w-8 h-8 shrink-0 rounded-full bg-zinc-100 dark:bg-zinc-800 flex items-center justify-center text-xs font-bold text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700" aria-hidden="true">
+                                                {(course.teacher_name || '?').charAt(0).toUpperCase()}
                                             </div>
                                             <span className="text-sm font-semibold text-zinc-600 dark:text-zinc-400 truncate max-w-30">
-                                                {course.teacher_name}
+                                                {course.teacher_name || 'Викладач'}
                                             </span>
                                         </div>
                                         {isEnrolled && (
@@ -345,11 +345,11 @@ function Dashboard() {
                                         )}
                                     </div>
                                     
-                                    <h3 className="text-xl font-bold text-zinc-900 dark:text-zinc-100 mb-3 tracking-tight group-hover:text-blue-600 transition-colors line-clamp-2">
+                                    <h3 title={course.title} className="text-xl font-bold text-zinc-900 dark:text-zinc-100 mb-3 tracking-tight group-hover:text-blue-600 transition-colors line-clamp-2 break-words">
                                         {course.title}
                                     </h3>
                                     
-                                    <div className="text-sm text-zinc-500 dark:text-zinc-400 line-clamp-3 mb-6 flex-1 leading-relaxed" dangerouslySetInnerHTML={{ __html: typeof course.description === 'string' ? course.description : '' }}></div>
+                                    <div className="text-sm text-zinc-500 dark:text-zinc-400 line-clamp-3 mb-6 flex-1 leading-relaxed break-words [&_*]:break-words" dangerouslySetInnerHTML={{ __html: typeof course.description === 'string' ? course.description : '' }}></div>
                                     
                                     {showProgress && (
                                         <div className="mb-6">
@@ -357,7 +357,7 @@ function Dashboard() {
                                                 <span className="text-xs font-bold text-zinc-400 uppercase tracking-wider">Прогрес</span>
                                                 <span className="text-sm font-black text-blue-600">{progressPercentage}%</span>
                                             </div>
-                                            <div className="w-full bg-zinc-100 dark:bg-zinc-800 rounded-full h-1.5 overflow-hidden">
+                                            <div className="w-full bg-zinc-100 dark:bg-zinc-800 rounded-full h-1.5 overflow-hidden" role="progressbar" aria-label={`Прогрес курсу ${course.title}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercentage}>
                                                 <div className="bg-blue-600 h-1.5 rounded-full transition-all duration-1000 ease-out" style={{ width: `${progressPercentage}%` }}></div>
                                             </div>
                                         </div>
@@ -369,8 +369,13 @@ function Dashboard() {
                                         </Link>
                                         
                                         {user.role === 'student' && !isEnrolled && (
-                                            <button onClick={() => handleEnroll(course.id)} className="ui-button-primary flex-1">
-                                                Приєднатися
+                                            <button
+                                                type="button"
+                                                onClick={() => handleEnroll(course.id)}
+                                                disabled={enrollingId !== null}
+                                                className="ui-button-primary flex-1 disabled:opacity-60 disabled:cursor-not-allowed"
+                                            >
+                                                {enrollingId === course.id ? 'Запис...' : 'Приєднатися'}
                                             </button>
                                         )}
                                     </div>
