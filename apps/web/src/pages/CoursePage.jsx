@@ -10,6 +10,7 @@ import ConfirmModal from '../components/ConfirmModal';
 import CourseFormModal from '../components/CourseFormModal';
 import { getApiAssetUrl } from '../apiConfig';
 import { formatDate, formatDateOnly, formatDateTime, getDeadlineInfo } from '../utils/date';
+import { sanitizeHtml } from '../utils/sanitizeHtml';
 
 function CoursePage() {
     const { id } = useParams(); 
@@ -522,7 +523,7 @@ function CoursePage() {
                             НАЗАД ДО ПАНЕЛІ
                         </Link>
                         <h1 className="mb-4 break-words">{course.title}</h1>
-                        <div className="prose prose-lg dark:prose-invert text-zinc-500 dark:text-zinc-400 max-w-none line-clamp-2 break-words overflow-hidden" dangerouslySetInnerHTML={{ __html: course.description }}></div>
+                        <div className="prose prose-lg dark:prose-invert text-zinc-500 dark:text-zinc-400 max-w-none line-clamp-2 break-words overflow-hidden" dangerouslySetInnerHTML={{ __html: sanitizeHtml(course.description) }}></div>
                     </div>
 
                     {canManage && (
@@ -797,7 +798,7 @@ function CoursePage() {
                                                     </div>
                                                 </div>
                                                 
-                                                <div className="prose dark:prose-invert max-w-none text-zinc-500 dark:text-zinc-400 mb-8 break-words overflow-hidden w-full" dangerouslySetInnerHTML={{ __html: assignment.description }}></div>
+                                                <div className="prose dark:prose-invert max-w-none text-zinc-500 dark:text-zinc-400 mb-8 break-words overflow-hidden w-full" dangerouslySetInnerHTML={{ __html: sanitizeHtml(assignment.description) }}></div>
                                                 
                                                 <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-zinc-100 dark:border-zinc-800">
                                                     {assignment.file_url && <a href={getApiAssetUrl(assignment.file_url)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm font-bold text-blue-600 hover:text-blue-700 bg-blue-50 dark:bg-blue-500/10 px-4 py-2 rounded-xl transition-colors"><svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg> Завантажити матеріали</a>}

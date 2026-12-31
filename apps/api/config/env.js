@@ -6,9 +6,7 @@ const dotenv = require('dotenv');
 dotenv.config({ path: path.join(__dirname, '..', '.env'), quiet: true });
 
 const DEFAULT_CORS_ORIGINS = [
-    'http://localhost:5173',
-    'https://edu-systemf.vercel.app',
-    'https://edu-system-6xs4ebnha-lroma7347-1814s-projects.vercel.app'
+    'http://localhost:5173'
 ];
 
 const MIN_PRODUCTION_JWT_SECRET_LENGTH = 32;
@@ -41,6 +39,13 @@ function parseTrustProxy(value) {
 
 function readJwtSecret(source) {
     return typeof source.JWT_SECRET === 'string' ? source.JWT_SECRET.trim() : '';
+}
+
+function parsePositiveInt(value, fallback) {
+    if (value === undefined || value === null || String(value).trim() === '') return fallback;
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed <= 0) return fallback;
+    return parsed;
 }
 
 function validateEnv(source = {}) {
@@ -89,10 +94,18 @@ function buildConfig(source = {}) {
             isTest,
             port: Number(source.PORT) || 5000,
             jwtSecret: jwtSecret || (isTest ? 'test-jwt-secret' : ''),
-            corsOrigins: corsOrigins.length > 0 ? corsOrigins : DEFAULT_CORS_ORIGINS,
+            corsOrigins: corsOrigins.length > 0
+                ? corsOrigins
+                : (isProduction ? [] : DEFAULT_CORS_ORIGINS),
             databaseUrl: source.DATABASE_URL,
             databaseSsl: source.DATABASE_SSL,
-            trustProxy: parseTrustProxy(source.TRUST_PROXY)
+            trustProxy: parseTrustProxy(source.TRUST_PROXY),
+            rateLimit: {
+                authWindowMs: 15 * 60 * 1000,
+                authMax: parsePositiveInt(source.RATE_LIMIT_AUTH_MAX, isTest ? 10000 : (isProduction ? 30 : 200)),
+                uploadWindowMs: 60 * 60 * 1000,
+                uploadMax: parsePositiveInt(source.RATE_LIMIT_UPLOAD_MAX, isTest ? 10000 : (isProduction ? 60 : 300))
+            }
         }
     };
 }

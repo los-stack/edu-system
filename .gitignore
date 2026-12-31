@@ -24,6 +24,12 @@ coverage/
 .eslintcache
 *.tsbuildinfo
 
+# Playwright test artifacts
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
+
 # Temporary files and local overrides
 *.local
 *.tmp

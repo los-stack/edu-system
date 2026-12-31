@@ -1,10 +1,48 @@
-﻿const env = require('./env');
+﻿'use strict';
+
+const env = require('./env');
 const cloudinary = require('cloudinary').v2;
-const { CloudinaryStorage } = require('multer-storage-cloudinary');
 const multer = require('multer');
 const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
+
+// Мінімальний multer storage engine для Cloudinary SDK v2 без залежності
+// multer-storage-cloudinary (вона сумісна лише з cloudinary 1.x).
+class CloudinaryStorage {
+    constructor({ cloudinary: cloudinaryClient, params }) {
+        this.cloudinary = cloudinaryClient;
+        this.params = params;
+    }
+
+    async _handleFile(req, file, callback) {
+        try {
+            const uploadOptions = typeof this.params === 'function'
+                ? await this.params(req, file)
+                : this.params;
+            const response = await new Promise((resolve, reject) => {
+                const stream = this.cloudinary.uploader.upload_stream(uploadOptions, (error, result) => {
+                    if (error) return reject(error);
+                    return resolve(result);
+                });
+                file.stream.pipe(stream);
+            });
+            callback(null, {
+                path: response.secure_url,
+                size: response.bytes,
+                filename: response.public_id
+            });
+        } catch (error) {
+            callback(error);
+        }
+    }
+
+    _removeFile(req, file, callback) {
+        const options = { invalidate: true };
+        if (file && file.resource_type) options.resource_type = file.resource_type;
+        this.cloudinary.uploader.destroy(file.filename, options, callback);
+    }
+}
 
 const cloudinaryCredentials = [
     process.env.CLOUDINARY_CLOUD_NAME,
@@ -19,10 +57,102 @@ const usingLocalUploads = !hasCloudinaryCredentials
     && !env.isProduction;
 
 const uploadsDirectory = path.join(__dirname, '..', 'uploads');
-const AVATAR_MAX_SIZE_BYTES = 2 * 1024 * 1024;
-const ASSIGNMENT_MAX_SIZE_BYTES = 10 * 1024 * 1024;
-const AVATAR_ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
-const AVATAR_ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'];
+
+const MB = 1024 * 1024;
+const AVATAR_MAX_SIZE_BYTES = 2 * MB;
+const MATERIAL_MAX_SIZE_BYTES = 10 * MB;
+const SUBMISSION_MAX_SIZE_BYTES = 5 * MB;
+
+const AVATAR_ALLOWED_MIME_BY_EXT = {
+    '.jpg': ['image/jpeg'],
+    '.jpeg': ['image/jpeg'],
+    '.png': ['image/png'],
+    '.webp': ['image/webp']
+};
+const IMAGE_EXTENSIONS = new Set(Object.keys(AVATAR_ALLOWED_MIME_BY_EXT));
+
+const MATERIAL_ALLOWED_MIME_BY_EXT = {
+    ...AVATAR_ALLOWED_MIME_BY_EXT,
+    '.pdf': ['application/pdf'],
+    '.txt': ['text/plain'],
+    '.csv': ['text/csv', 'application/csv', 'application/vnd.ms-excel', 'text/plain'],
+    '.doc': ['application/msword'],
+    '.docx': ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    '.xls': ['application/vnd.ms-excel'],
+    '.xlsx': ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+    '.ppt': ['application/vnd.ms-powerpoint'],
+    '.pptx': ['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+    '.odt': ['application/vnd.oasis.opendocument.text'],
+    '.rtf': ['application/rtf', 'text/rtf'],
+    '.zip': ['application/zip', 'application/x-zip-compressed'],
+    '.rar': ['application/vnd.rar', 'application/x-rar-compressed', 'application/x-rar'],
+    '.7z': ['application/x-7z-compressed']
+};
+
+const DANGEROUS_EXTENSIONS = new Set([
+    '.html', '.htm', '.xhtml', '.svg', '.xml',
+    '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.css', '.wasm',
+    '.php', '.phtml', '.jsp', '.asp', '.aspx', '.cgi', '.pl', '.py', '.rb',
+    '.sh', '.bash', '.bat', '.cmd', '.com', '.exe', '.dll', '.msi', '.scr',
+    '.ps1', '.vbs', '.jar', '.swf'
+]);
+const KNOWN_EXTENSIONS = new Set([
+    ...DANGEROUS_EXTENSIONS,
+    ...Object.keys(MATERIAL_ALLOWED_MIME_BY_EXT)
+]);
+
+const MATERIAL_TYPE_MESSAGE = 'Неприпустимий тип файлу. Дозволені формати: PDF, DOC/DOCX, XLS/XLSX, PPT/PPTX, TXT, CSV, ODT, RTF, ZIP, RAR, 7Z, JPG, PNG, WebP.';
+const AVATAR_TYPE_MESSAGE = 'Неприпустимий тип файлу. Дозволено лише JPG, PNG або WebP.';
+const DOUBLE_EXTENSION_MESSAGE = 'Файли з подвійним розширенням заборонені.';
+
+function validateUploadFile(file, allowedMimeByExt, typeMessage) {
+    const originalName = file && typeof file.originalname === 'string' ? file.originalname : '';
+    const normalizedPath = originalName.replace(/\\/g, '/');
+    const baseName = normalizedPath.split('/').pop() || '';
+
+    if (!baseName || baseName.length > 200 || /[\u0000-\u001f\u007f]/.test(baseName)) {
+        return { error: 'Некоректна назва файлу.' };
+    }
+
+    const lowerName = baseName.toLowerCase();
+    const parts = lowerName.split('.');
+    if (parts.length < 2 || !parts[0]) {
+        return { error: typeMessage };
+    }
+
+    const extension = `.${parts[parts.length - 1]}`;
+    const middleParts = parts.slice(1, -1);
+    if (middleParts.some((part) => KNOWN_EXTENSIONS.has(`.${part}`))) {
+        return { error: DOUBLE_EXTENSION_MESSAGE };
+    }
+
+    if (!Object.prototype.hasOwnProperty.call(allowedMimeByExt, extension)) {
+        return { error: typeMessage };
+    }
+
+    const mimeType = typeof file.mimetype === 'string'
+        ? file.mimetype.toLowerCase().split(';')[0].trim()
+        : '';
+    if (!allowedMimeByExt[extension].includes(mimeType)) {
+        return { error: typeMessage };
+    }
+
+    return { extension };
+}
+
+function createFileFilter(allowedMimeByExt, typeMessage) {
+    return (req, file, callback) => {
+        const validation = validateUploadFile(file, allowedMimeByExt, typeMessage);
+        if (validation.error) {
+            const error = new Error(validation.error);
+            error.code = validation.error === DOUBLE_EXTENSION_MESSAGE
+                ? 'DOUBLE_EXTENSION'
+                : 'INVALID_FILE_TYPE';
+            return callback(error);
+        }
+        return callback(null, true);
+    };
+}
 
 let storage;
 let avatarStorage;
@@ -37,13 +167,11 @@ if (hasCloudinaryCredentials) {
     storage = new CloudinaryStorage({
         cloudinary,
         params: async (req, file) => {
-            const ext = path.extname(file.originalname).slice(1).toLowerCase();
-            const rawExtensions = ['zip', 'rar', '7z', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'odt', 'rtf'];
-            const isRaw = rawExtensions.includes(ext);
-
+            const extension = path.extname(file.originalname || '').toLowerCase();
+            const isImage = IMAGE_EXTENSIONS.has(extension);
             return {
                 folder: 'eplatform_files',
-                resource_type: isRaw ? 'raw' : 'auto',
+                resource_type: isImage ? 'image' : 'raw',
                 public_id: `${Date.now()}_${randomUUID()}`
             };
         }
@@ -63,14 +191,15 @@ if (hasCloudinaryCredentials) {
     storage = multer.diskStorage({
         destination: uploadsDirectory,
         filename: (req, file, callback) => {
-            callback(null, Date.now() + '-' + randomUUID() + path.extname(file.originalname).toLowerCase());
+            const extension = path.extname(file.originalname || '').toLowerCase();
+            callback(null, Date.now() + '-' + randomUUID() + extension);
         }
     });
 
     avatarStorage = multer.diskStorage({
         destination: uploadsDirectory,
         filename: (req, file, callback) => {
-            const extension = path.extname(file.originalname).toLowerCase();
+            const extension = path.extname(file.originalname || '').toLowerCase();
             callback(null, 'avatar-' + (req.user ? req.user.id : 'user') + '-' + Date.now() + '-' + randomUUID() + extension);
         }
     });
@@ -81,28 +210,22 @@ if (hasCloudinaryCredentials) {
     throw new Error(reason);
 }
 
-const upload = multer({
+const materialUpload = multer({
     storage,
-    limits: { fileSize: ASSIGNMENT_MAX_SIZE_BYTES }
+    limits: { fileSize: MATERIAL_MAX_SIZE_BYTES, files: 1 },
+    fileFilter: createFileFilter(MATERIAL_ALLOWED_MIME_BY_EXT, MATERIAL_TYPE_MESSAGE)
 });
 
-function avatarFileFilter(req, file, callback) {
-    const extension = path.extname(file.originalname || '').toLowerCase();
-    const mimeType = typeof file.mimetype === 'string' ? file.mimetype.toLowerCase() : '';
-
-    if (!AVATAR_ALLOWED_MIME_TYPES.includes(mimeType) || !AVATAR_ALLOWED_EXTENSIONS.includes(extension)) {
-        const error = new Error('Неприпустимий тип файлу. Дозволено лише JPG, PNG або WebP.');
-        error.code = 'INVALID_AVATAR_TYPE';
-        return callback(error);
-    }
-
-    return callback(null, true);
-}
+const submissionUpload = multer({
+    storage,
+    limits: { fileSize: SUBMISSION_MAX_SIZE_BYTES, files: 1 },
+    fileFilter: createFileFilter(MATERIAL_ALLOWED_MIME_BY_EXT, MATERIAL_TYPE_MESSAGE)
+});
 
 const avatarUpload = multer({
     storage: avatarStorage,
     limits: { fileSize: AVATAR_MAX_SIZE_BYTES, files: 1 },
-    fileFilter: avatarFileFilter
+    fileFilter: createFileFilter(AVATAR_ALLOWED_MIME_BY_EXT, AVATAR_TYPE_MESSAGE)
 });
 
 function wrapSingle(multerInstance, fieldName) {
@@ -116,44 +239,49 @@ function wrapSingle(multerInstance, fieldName) {
     };
 }
 
-const uploadCloud = {
-    single: (fieldName) => wrapSingle(upload, fieldName)
-};
-
-const uploadAvatar = {
-    single: (fieldName = 'avatar') => wrapSingle(avatarUpload, fieldName)
-};
-
-function uploadAssignmentFile(req, res, next) {
-    uploadCloud.single('file')(req, res, (err) => {
-        if (!err) return next();
-        if (err.code === 'LIMIT_FILE_SIZE') {
-            return res.status(400).json({ error: 'Файл занадто великий. Максимальний розмір: 10 МБ.' });
-        }
-        if (err.code === 'LIMIT_UNEXPECTED_FILE') {
-            return res.status(400).json({ error: 'Непередбачене поле файлу. Використовуйте поле "file".' });
-        }
-        console.error('Помилка завантаження файлу:', err.message);
-        return res.status(400).json({ error: 'Помилка при завантаженні файлу.' });
-    });
+function createUploadMiddleware({ multerInstance, fieldName, maxSizeMessage, fieldMessage, logLabel }) {
+    const uploadSingle = wrapSingle(multerInstance, fieldName);
+    return (req, res, next) => {
+        uploadSingle(req, res, (err) => {
+            if (!err) return next();
+            if (err.code === 'LIMIT_FILE_SIZE') {
+                return res.status(400).json({ error: maxSizeMessage });
+            }
+            if (err.code === 'INVALID_FILE_TYPE' || err.code === 'DOUBLE_EXTENSION') {
+                return res.status(400).json({ error: err.message });
+            }
+            if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+                return res.status(400).json({ error: fieldMessage });
+            }
+            console.error(`Помилка завантаження (${logLabel}):`, err.message);
+            return res.status(400).json({ error: 'Помилка при завантаженні файлу.' });
+        });
+    };
 }
 
-function uploadAvatarFile(req, res, next) {
-    uploadAvatar.single('avatar')(req, res, (err) => {
-        if (!err) return next();
-        if (err.code === 'LIMIT_FILE_SIZE') {
-            return res.status(400).json({ error: 'Зображення занадто велике. Максимальний розмір: 2 МБ.' });
-        }
-        if (err.code === 'INVALID_AVATAR_TYPE') {
-            return res.status(400).json({ error: err.message });
-        }
-        if (err.code === 'LIMIT_UNEXPECTED_FILE') {
-            return res.status(400).json({ error: 'Некоректне поле файлу. Використовуйте поле "avatar".' });
-        }
-        console.error('Помилка завантаження аватара:', err.message);
-        return res.status(400).json({ error: 'Помилка при завантаженні аватара.' });
-    });
-}
+const uploadMaterialFile = createUploadMiddleware({
+    multerInstance: materialUpload,
+    fieldName: 'file',
+    maxSizeMessage: 'Файл занадто великий. Максимальний розмір: 10 МБ.',
+    fieldMessage: 'Непередбачене поле файлу. Використовуйте поле "file".',
+    logLabel: 'матеріал'
+});
+
+const uploadSubmissionFile = createUploadMiddleware({
+    multerInstance: submissionUpload,
+    fieldName: 'file',
+    maxSizeMessage: 'Файл занадто великий. Максимальний розмір роботи: 5 МБ.',
+    fieldMessage: 'Непередбачене поле файлу. Використовуйте поле "file".',
+    logLabel: 'робота'
+});
+
+const uploadAvatarFile = createUploadMiddleware({
+    multerInstance: avatarUpload,
+    fieldName: 'avatar',
+    maxSizeMessage: 'Зображення занадто велике. Максимальний розмір: 2 МБ.',
+    fieldMessage: 'Некоректне поле файлу. Використовуйте поле "avatar".',
+    logLabel: 'аватар'
+});
 
 function extractCloudinaryPublicId(fileUrl) {
     try {
@@ -182,6 +310,15 @@ function extractCloudinaryPublicId(fileUrl) {
     }
 }
 
+function detectCloudinaryResourceType(fileUrl) {
+    try {
+        const parsed = new URL(fileUrl);
+        return parsed.pathname.includes('/raw/upload/') ? 'raw' : 'image';
+    } catch {
+        return 'image';
+    }
+}
+
 async function deleteStoredFile(fileUrl) {
     if (typeof fileUrl !== 'string' || !fileUrl) return false;
 
@@ -199,7 +336,8 @@ async function deleteStoredFile(fileUrl) {
         if (/^https?:\/\//i.test(fileUrl) && hasCloudinaryCredentials) {
             const publicId = extractCloudinaryPublicId(fileUrl);
             if (!publicId) return false;
-            const result = await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
+            const resourceType = detectCloudinaryResourceType(fileUrl);
+            const result = await cloudinary.uploader.destroy(publicId, { resource_type: resourceType });
             return result && result.result === 'ok';
         }
 
@@ -212,11 +350,19 @@ async function deleteStoredFile(fileUrl) {
 
 module.exports = {
     cloudinary,
-    uploadCloud,
-    uploadAvatar,
-    uploadAssignmentFile,
+    uploadCloud: {
+        single: (fieldName) => wrapSingle(materialUpload, fieldName)
+    },
+    uploadMaterialFile,
+    uploadSubmissionFile,
+    uploadAssignmentFile: uploadMaterialFile,
     uploadAvatarFile,
     deleteStoredFile,
+    validateUploadFile,
     AVATAR_MAX_SIZE_BYTES,
-    ASSIGNMENT_MAX_SIZE_BYTES
+    MATERIAL_MAX_SIZE_BYTES,
+    SUBMISSION_MAX_SIZE_BYTES,
+    ASSIGNMENT_MAX_SIZE_BYTES: MATERIAL_MAX_SIZE_BYTES,
+    MATERIAL_ALLOWED_MIME_BY_EXT,
+    AVATAR_ALLOWED_MIME_BY_EXT
 };

@@ -11,6 +11,13 @@ const {
     findQuizWithCourse
 } = require('../utils/access');
 const { notifyMany, notifyUser } = require('../utils/notify');
+const { RICH_TEXT_MAX_LENGTH, sanitizeRichText } = require('../utils/sanitize');
+
+const TITLE_MAX_LENGTH = 255;
+const QUESTION_MAX_LENGTH = 2000;
+const OPTION_MAX_LENGTH = 1000;
+const MAX_QUESTIONS = 100;
+const MAX_OPTIONS = 20;
 
 function validateQuizPayload(body) {
     const payload = body && typeof body === 'object' ? body : {};
@@ -19,11 +26,20 @@ function validateQuizPayload(body) {
     if (typeof title !== 'string' || !title.trim()) {
         return { error: 'Назва тесту є обовʼязковою' };
     }
+    if (title.trim().length > TITLE_MAX_LENGTH) {
+        return { error: 'Назва тесту занадто довга' };
+    }
     if (description !== undefined && description !== null && typeof description !== 'string') {
         return { error: 'Некоректний опис тесту' };
     }
+    if (typeof description === 'string' && description.length > RICH_TEXT_MAX_LENGTH) {
+        return { error: 'Опис тесту занадто довгий' };
+    }
     if (!Array.isArray(questions) || questions.length === 0) {
         return { error: 'Тест має містити щонайменше одне питання' };
+    }
+    if (questions.length > MAX_QUESTIONS) {
+        return { error: `Тест може містити максимум ${MAX_QUESTIONS} питань` };
     }
 
     const normalizedQuestions = [];
@@ -36,14 +52,23 @@ function validateQuizPayload(body) {
         if (typeof question.question_text !== 'string' || !question.question_text.trim()) {
             return { error: `Питання ${i + 1} не може бути порожнім` };
         }
+        if (question.question_text.trim().length > QUESTION_MAX_LENGTH) {
+            return { error: `Питання ${i + 1} занадто довге` };
+        }
         if (!Array.isArray(question.options) || question.options.length < 2) {
             return { error: `Питання ${i + 1} має містити щонайменше два варіанти відповіді` };
+        }
+        if (question.options.length > MAX_OPTIONS) {
+            return { error: `Питання ${i + 1} може містити максимум ${MAX_OPTIONS} варіантів` };
         }
 
         const options = [];
         for (const option of question.options) {
             if (typeof option !== 'string' || !option.trim()) {
                 return { error: `Питання ${i + 1} містить порожній варіант відповіді` };
+            }
+            if (option.trim().length > OPTION_MAX_LENGTH) {
+                return { error: `Питання ${i + 1} містить занадто довгий варіант відповіді` };
             }
             options.push(option.trim());
         }
@@ -63,7 +88,7 @@ function validateQuizPayload(body) {
     return {
         data: {
             title: title.trim(),
-            description: description ?? '',
+            description: sanitizeRichText(description ?? ''),
             questions: normalizedQuestions
         }
     };
@@ -300,6 +325,9 @@ const updateQuiz = asyncHandler(async (req, res) => {
         if (typeof body.title !== 'string' || !body.title.trim()) {
             return res.status(400).json({ error: 'Назва тесту є обовʼязковою' });
         }
+        if (body.title.trim().length > TITLE_MAX_LENGTH) {
+            return res.status(400).json({ error: 'Назва тесту занадто довга' });
+        }
         nextTitle = body.title.trim();
     }
 
@@ -308,7 +336,12 @@ const updateQuiz = asyncHandler(async (req, res) => {
         if (body.description !== null && typeof body.description !== 'string') {
             return res.status(400).json({ error: 'Некоректний опис тесту' });
         }
-        nextDescription = body.description ?? '';
+        if (typeof body.description === 'string' && body.description.length > RICH_TEXT_MAX_LENGTH) {
+            return res.status(400).json({ error: 'Опис тесту занадто довгий' });
+        }
+        nextDescription = body.description === null || body.description === undefined
+            ? ''
+            : sanitizeRichText(body.description);
     }
 
     const updated = await db.query(

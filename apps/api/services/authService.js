@@ -7,25 +7,36 @@ const env = require('../config/env');
 const { hashToken, PURPOSE_PASSWORD_RESET, PURPOSE_EMAIL_VERIFICATION } = require('../utils/authTokens');
 const { sendEmailVerificationEmail, sendPasswordResetEmail } = require('../utils/emailFlows');
 const { validatePasswordStrength } = require('../utils/passwordPolicy');
+const { authCookieOptions } = require('../utils/cookies');
 
 const GENERIC_RESET_MESSAGE = 'Якщо акаунт з такою адресою існує, лист із інструкціями надіслано.';
+const TOKEN_TTL_SECONDS = 24 * 60 * 60;
 
 function cookieOptions() {
-    return {
-        httpOnly: true,
-        secure: env.isProduction,
-        sameSite: env.isProduction ? 'none' : 'lax'
-    };
+    return authCookieOptions();
 }
 
 function signToken(user) {
-    return jwt.sign({ id: user.id, role: user.role }, env.jwtSecret, { expiresIn: '24h' });
+    return jwt.sign(
+        {
+            id: user.id,
+            role: user.role,
+            tv: Number(user.token_version) || 0
+        },
+        env.jwtSecret,
+        { expiresIn: TOKEN_TTL_SECONDS }
+    );
 }
 
 async function register({ name, email, password, role }) {
     const safeRole = role || 'student';
     if (!['student', 'teacher'].includes(safeRole)) {
         return { status: 400, body: { error: 'Вказана недопустима роль' } };
+    }
+
+    const passwordError = validatePasswordStrength(password);
+    if (passwordError) {
+        return { status: 400, body: { error: passwordError } };
     }
 
     const userExists = await db.query('SELECT * FROM users WHERE email = $1', [email]);
@@ -73,6 +84,10 @@ async function register({ name, email, password, role }) {
 }
 
 async function login({ email, password }) {
+    if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
+        return { status: 400, body: { error: 'Введіть email і пароль' } };
+    }
+
     const userResult = await db.query('SELECT * FROM users WHERE email = $1', [email]);
     if (userResult.rows.length === 0) {
         return { status: 401, body: { error: 'Невірний email або пароль' } };
@@ -118,7 +133,7 @@ async function forgotPassword(email) {
 }
 
 async function resetPassword({ token, newPassword }) {
-    if (!token) {
+    if (typeof token !== 'string' || !token) {
         return { status: 400, body: { error: 'Відсутній токен скидання пароля' } };
     }
 
@@ -147,7 +162,10 @@ async function resetPassword({ token, newPassword }) {
         }
 
         const userId = tokenRes.rows[0].user_id;
-        await client.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hashedPassword, userId]);
+        await client.query(
+            'UPDATE users SET password_hash = $1, token_version = token_version + 1 WHERE id = $2',
+            [hashedPassword, userId]
+        );
         await client.query('UPDATE user_tokens SET used_at = NOW() WHERE id = $1', [tokenRes.rows[0].id]);
         await client.query(
             `UPDATE user_tokens
@@ -166,7 +184,7 @@ async function resetPassword({ token, newPassword }) {
 }
 
 async function verifyEmail(token) {
-    if (!token) {
+    if (typeof token !== 'string' || !token) {
         return { status: 400, body: { error: 'Відсутній токен підтвердження email' } };
     }
 
@@ -239,6 +257,7 @@ async function resendVerification(userId) {
 
 module.exports = {
     cookieOptions,
+    TOKEN_TTL_SECONDS,
     register,
     login,
     forgotPassword,

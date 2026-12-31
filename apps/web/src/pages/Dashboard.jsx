@@ -5,6 +5,7 @@ import toast from 'react-hot-toast';
 import CourseFormModal from '../components/CourseFormModal';
 import ConfirmModal from '../components/ConfirmModal';
 import { formatDeadlineCountdown, getDeadlineInfo } from '../utils/date';
+import { sanitizeHtml } from '../utils/sanitizeHtml';
 
 function Dashboard() {
     const navigate = useNavigate();
@@ -349,7 +350,7 @@ function Dashboard() {
                                         {course.title}
                                     </h3>
                                     
-                                    <div className="text-sm text-zinc-500 dark:text-zinc-400 line-clamp-3 mb-6 flex-1 leading-relaxed break-words [&_*]:break-words" dangerouslySetInnerHTML={{ __html: typeof course.description === 'string' ? course.description : '' }}></div>
+                                    <div className="text-sm text-zinc-500 dark:text-zinc-400 line-clamp-3 mb-6 flex-1 leading-relaxed break-words [&_*]:break-words" dangerouslySetInnerHTML={{ __html: sanitizeHtml(course.description) }}></div>
                                     
                                     {showProgress && (
                                         <div className="mb-6">

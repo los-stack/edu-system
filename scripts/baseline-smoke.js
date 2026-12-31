@@ -63,11 +63,33 @@ class Session {
   }
 }
 
-async function api(pathname, options = {}) {
-  const { method = 'GET', session, json, form, timeout = 15000, raw = false } = options;
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+async function fetchCsrfToken(session) {
   const headers = {};
   if (session && session.cookieHeader()) {
     headers.Cookie = session.cookieHeader();
+  }
+  const response = await fetch(`${BASE_URL}/api/auth/csrf`, {
+    headers,
+    signal: AbortSignal.timeout(15000)
+  });
+  if (session) session.absorb(response);
+  return session ? session.cookies.get('csrf_token') : null;
+}
+
+async function api(pathname, options = {}) {
+  const { method = 'GET', session, json, form, timeout = 15000, raw = false } = options;
+  const headers = {};
+  const jar = session || new Session();
+  const unsafe = !SAFE_METHODS.has(String(method).toUpperCase());
+  if (unsafe) {
+    let token = jar.cookies.get('csrf_token');
+    if (!token) token = await fetchCsrfToken(jar);
+    headers['X-CSRF-Token'] = token;
+  }
+  if (jar.cookieHeader()) {
+    headers.Cookie = jar.cookieHeader();
   }
   let body;
   if (form) {
@@ -83,9 +105,7 @@ async function api(pathname, options = {}) {
     body,
     signal: AbortSignal.timeout(timeout)
   });
-  if (session) {
-    session.absorb(response);
-  }
+  jar.absorb(response);
 
   const contentType = response.headers.get('content-type') || '';
   if (raw) {
@@ -472,7 +492,7 @@ async function main() {
     });
 
     await check('P5', 'profile', 'Вхід із новим паролем', '200', async () => {
-      const res = await api('/api/auth/login', { method: 'POST', json: { email: student1.email, password: NEW_PASSWORD } });
+      const res = await api('/api/auth/login', { method: 'POST', session: sStudent1, json: { email: student1.email, password: NEW_PASSWORD } });
       return { pass: res.status === 200, actual: `status ${res.status}` };
     });
 
@@ -618,6 +638,9 @@ async function main() {
   } finally {
     if (!KEEP_DATA) {
       try {
+        await db.query(
+          "DELETE FROM admin_audit_log WHERE actor_email LIKE 'baseline.%@example.test' OR details::text ILIKE '%baseline.%@example.test%'"
+        );
         await db.query("DELETE FROM users WHERE email LIKE 'baseline.%@example.test'");
       } catch (cleanupError) {
         console.error('DB cleanup error:', cleanupError.message);

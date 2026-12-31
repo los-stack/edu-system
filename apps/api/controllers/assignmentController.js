@@ -16,6 +16,9 @@ const {
     notifyMany,
     sendNotificationEmail
 } = require('../utils/notify');
+const { RICH_TEXT_MAX_LENGTH, sanitizeRichText } = require('../utils/sanitize');
+
+const TITLE_MAX_LENGTH = 255;
 
 function parseGradeBody(body) {
     const payload = body && typeof body === 'object' ? body : {};
@@ -102,13 +105,34 @@ const submitAssignment = asyncHandler(async (req, res) => {
 
     const fileUrl = req.file.path;
 
-    const result = await db.query(`
-        INSERT INTO submissions (assignment_id, student_id, file_url)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (assignment_id, student_id)
-        DO UPDATE SET file_url = EXCLUDED.file_url, submitted_at = CURRENT_TIMESTAMP
-        RETURNING *
-    `, [assignment.id, studentId, fileUrl]);
+    let result;
+    let previousFileUrl = null;
+    try {
+        const previousRes = await db.query(
+            'SELECT file_url FROM submissions WHERE assignment_id = $1 AND student_id = $2',
+            [assignment.id, studentId]
+        );
+        previousFileUrl = previousRes.rows[0]?.file_url || null;
+
+        result = await db.query(`
+            INSERT INTO submissions (assignment_id, student_id, file_url)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (assignment_id, student_id)
+            DO UPDATE SET file_url = EXCLUDED.file_url, submitted_at = CURRENT_TIMESTAMP
+            RETURNING *
+        `, [assignment.id, studentId, fileUrl]);
+    } catch (error) {
+        await deleteStoredFile(fileUrl);
+        throw error;
+    }
+
+    if (previousFileUrl && previousFileUrl !== fileUrl) {
+        try {
+            await deleteStoredFile(previousFileUrl);
+        } catch (fileError) {
+            console.error('Не вдалося видалити попередній файл роботи:', fileError.message);
+        }
+    }
 
     try {
         const userQuery = await db.query('SELECT name FROM users WHERE id = $1', [studentId]);
@@ -167,6 +191,10 @@ const updateAssignment = asyncHandler(async (req, res) => {
                 if (uploadedFileUrl) await deleteStoredFile(uploadedFileUrl);
                 return res.status(400).json({ error: 'Назва завдання є обовʼязковою' });
             }
+            if (body.title.trim().length > TITLE_MAX_LENGTH) {
+                if (uploadedFileUrl) await deleteStoredFile(uploadedFileUrl);
+                return res.status(400).json({ error: 'Назва завдання занадто довга' });
+            }
             nextTitle = body.title.trim();
         }
 
@@ -176,7 +204,13 @@ const updateAssignment = asyncHandler(async (req, res) => {
                 if (uploadedFileUrl) await deleteStoredFile(uploadedFileUrl);
                 return res.status(400).json({ error: 'Некоректний опис завдання' });
             }
-            nextDescription = body.description ?? '';
+            if (typeof body.description === 'string' && body.description.length > RICH_TEXT_MAX_LENGTH) {
+                if (uploadedFileUrl) await deleteStoredFile(uploadedFileUrl);
+                return res.status(400).json({ error: 'Опис завдання занадто довгий' });
+            }
+            nextDescription = body.description === null || body.description === undefined
+                ? ''
+                : sanitizeRichText(body.description);
         }
 
         let nextDueDate = current.due_date;

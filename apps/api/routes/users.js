@@ -3,6 +3,7 @@
 const express = require('express');
 const { body, validationResult } = require('express-validator');
 const authMiddleware = require('../middlewares/authMiddleware');
+const { uploadLimiter, passwordLimiter } = require('../middlewares/rateLimit');
 const { uploadAvatarFile } = require('../config/cloudinary');
 const userController = require('../controllers/userController');
 
@@ -45,9 +46,9 @@ router.get('/my-grades', authMiddleware, userController.getMyGrades);
 router.get('/my-deadlines', authMiddleware, userController.getMyDeadlines);
 router.get('/my-enrollments', authMiddleware, userController.getMyEnrollments);
 router.get('/my-submissions', authMiddleware, userController.getMySubmissions);
-router.post('/avatar', authMiddleware, uploadAvatarFile, userController.uploadAvatar);
+router.post('/avatar', authMiddleware, uploadLimiter, uploadAvatarFile, userController.uploadAvatar);
 router.delete('/avatar', authMiddleware, userController.deleteAvatar);
-router.put('/password', authMiddleware, userController.changePassword);
+router.put('/password', authMiddleware, passwordLimiter, userController.changePassword);
 router.get('/my-certificates', authMiddleware, userController.getMyCertificates);
 router.get('/my-progress', authMiddleware, userController.getMyProgress);
 router.get('/', authMiddleware, userController.listUsers);

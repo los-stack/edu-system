@@ -11,6 +11,12 @@ const listUsers = asyncHandler(async (req, res) => {
     res.json(users);
 });
 
+const listAuditLogs = asyncHandler(async (req, res) => {
+    const rawLimit = req.query && req.query.limit !== undefined ? Number(req.query.limit) : 100;
+    const logs = await adminService.listAuditLogs(Number.isInteger(rawLimit) ? rawLimit : 100);
+    res.json(logs);
+});
+
 const updateUserRole = asyncHandler(async (req, res) => {
     const userId = parseId(req.params.id);
     if (!userId) {
@@ -22,7 +28,7 @@ const updateUserRole = asyncHandler(async (req, res) => {
         return res.status(400).json({ error: 'Некоректна роль. Допустимі ролі: student, teacher, admin.' });
     }
 
-    const outcome = await adminService.updateUserRole({ actorId: req.user.id, userId, role });
+    const outcome = await adminService.updateUserRole({ actor: req.user, userId, role });
     return res.status(outcome.status).json(outcome.body);
 });
 
@@ -32,7 +38,7 @@ const deleteUser = asyncHandler(async (req, res) => {
         return res.status(404).json({ error: 'Користувача не знайдено' });
     }
 
-    const outcome = await adminService.deleteUser({ actorId: req.user.id, userId });
+    const outcome = await adminService.deleteUser({ actor: req.user, userId });
     return res.status(outcome.status).json(outcome.body);
 });
 
@@ -42,8 +48,8 @@ const deleteCourse = asyncHandler(async (req, res) => {
         return res.status(404).json({ error: 'Курс не знайдено' });
     }
 
-    const outcome = await adminService.deleteCourse(courseId);
+    const outcome = await adminService.deleteCourse({ actor: req.user, courseId });
     return res.status(outcome.status).json(outcome.body);
 });
 
-module.exports = { listUsers, updateUserRole, deleteUser, deleteCourse };
+module.exports = { listUsers, listAuditLogs, updateUserRole, deleteUser, deleteCourse };

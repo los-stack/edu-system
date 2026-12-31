@@ -5,13 +5,18 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   web:
-    name: Web — lint & build
+    name: Web — lint, build & tests
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -26,13 +31,34 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+      - name: Unit tests with coverage
+        run: npm run test:coverage
 
   api:
-    name: API — syntax check
+    name: API — integration tests
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: apps/api
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: edu_system_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d edu_system_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/edu_system_ci
+      DATABASE_SSL: 'false'
+      JWT_SECRET: ci-only-test-jwt-secret-not-for-production
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,11 +67,71 @@ jobs:
           cache: npm
           cache-dependency-path: apps/api/package-lock.json
       - run: npm ci
-      - name: Check JavaScript syntax
-        run: |
-          node --check server.js
-          node --check app.js
-          node --check ../../scripts/migrate.js
-          for file in config/*.js controllers/*.js middlewares/*.js routes/*.js services/*.js utils/*.js; do
-            node --check "$file"
-          done
+      - name: Run API tests on isolated test database
+        run: npm test
+
+  e2e:
+    name: E2E — Playwright
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: edu_system_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d edu_system_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/edu_system_ci
+      DATABASE_SSL: 'false'
+      JWT_SECRET: ci-only-test-jwt-secret-not-for-production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            apps/api/package-lock.json
+            apps/web/package-lock.json
+      - name: Install API dependencies
+        run: npm --prefix apps/api ci
+      - name: Install web dependencies
+        run: npm --prefix apps/web ci
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: npx playwright install --with-deps chromium
+      - name: Run E2E tests on isolated test database
+        run: npm run test:e2e
+        env:
+          CI: 'true'
+      - name: Upload Playwright artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts
+          path: |
+            apps/web/playwright-report
+            apps/web/test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  audit:
+    name: Audit — dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Audit API dependencies
+        run: npm --prefix apps/api audit --audit-level=high
+      - name: Audit web dependencies
+        run: npm --prefix apps/web audit --audit-level=high

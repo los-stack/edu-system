@@ -3,14 +3,15 @@
 /**
  * Інтеграційні тести T2.1–T4.1.
  *
- * Запускають Express-застосунок у процесі на випадковому порту та працюють із
- * локальною БД із apps/api/.env (кластер має бути запущений: npm run db:status).
- * Тестові дані мають email-префікс itest. і видаляються у after().
+ * Запускають Express-застосунок у процесі на випадковому порту. `npm test`
+ * створює ізольовану тестову БД (`<name>_test`), застосовує міграції та видаляє
+ * її після прогону; dev/prod база з apps/api/.env не використовується.
+ * Тестові дані мають email-префікс itest. і додатково прибираються у after().
  *
  * Листи під час тестів ніколи не надсилаються реальним SMTP: SMTP_HOST
  * прибирається для процесу, а доставка перевіряється через тестовий транспорт.
  *
- * Команда: npm run test:api (або npm --prefix apps/api test).
+ * Команда: npm run test:api (або npm test у apps/api).
  */
 
 const { test, before, after } = require('node:test');
@@ -81,11 +82,43 @@ class Session {
     }
 }
 
-async function api(pathname, options = {}) {
-    const { method = 'GET', session, json, form } = options;
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+async function fetchCsrfToken(session) {
     const headers = {};
     if (session && session.cookieHeader()) {
         headers.Cookie = session.cookieHeader();
+    }
+    const response = await fetch(`${baseUrl}/api/auth/csrf`, {
+        headers,
+        signal: AbortSignal.timeout(20000)
+    });
+    if (session) session.absorb(response);
+    return session ? session.cookies.get('csrf_token') : null;
+}
+
+async function csrfHeaders(extra = {}) {
+    const jar = new Session();
+    const token = await fetchCsrfToken(jar);
+    return {
+        ...extra,
+        Cookie: `csrf_token=${token}`,
+        'X-CSRF-Token': token
+    };
+}
+
+async function api(pathname, options = {}) {
+    const { method = 'GET', session, json, form } = options;
+    const headers = {};
+    const jar = session || new Session();
+    const unsafe = !SAFE_METHODS.has(String(method).toUpperCase());
+    if (unsafe) {
+        let token = jar.cookies.get('csrf_token');
+        if (!token) token = await fetchCsrfToken(jar);
+        headers['X-CSRF-Token'] = token;
+    }
+    if (jar.cookieHeader()) {
+        headers.Cookie = jar.cookieHeader();
     }
 
     let body;
@@ -102,7 +135,7 @@ async function api(pathname, options = {}) {
         body,
         signal: AbortSignal.timeout(20000)
     });
-    if (session) session.absorb(response);
+    jar.absorb(response);
 
     const text = await response.text();
     let data = null;
@@ -177,6 +210,7 @@ before(async () => {
     });
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 
+    await db.query("DELETE FROM admin_audit_log WHERE actor_email LIKE 'itest.%@example.test' OR details::text ILIKE '%itest.%@example.test%' OR details::text ILIKE '%ITest %'");
     await db.query("DELETE FROM users WHERE email LIKE 'itest.%@example.test'");
 
     const teacher1 = await registerUser('teacher1', 'ITest Teacher One', 'teacher');
@@ -229,6 +263,7 @@ before(async () => {
 
 after(async () => {
     try {
+        await db.query("DELETE FROM admin_audit_log WHERE actor_email LIKE 'itest.%@example.test' OR details::text ILIKE '%itest.%@example.test%' OR details::text ILIKE '%ITest %'");
         await db.query("DELETE FROM users WHERE email LIKE 'itest.%@example.test'");
     } catch (error) {
         console.error('ITest DB cleanup error:', error.message);
@@ -1280,7 +1315,7 @@ test('T3.1: керування ролями, захист останнього �
     });
     assert.equal(admin2SelfDemote.status, 403);
 
-    // Інший адмін може понизити адміна2; його сесія одразу втрачає адмін-права
+    // Інший адмін може понизити адміна2; його стара сесія інвалідується
     const demoteAdmin2 = await api(`/api/admin/users/${admin2.id}/role`, {
         method: 'PUT',
         session: adminSession,
@@ -1290,10 +1325,15 @@ test('T3.1: керування ролями, захист останнього �
     assert.equal(demoteAdmin2.data.user.role, 'teacher');
 
     const admin2Users = await api('/api/admin/users', { session: admin2Session });
-    assert.equal(admin2Users.status, 403);
+    assert.equal(admin2Users.status, 401);
     const admin2Profile = await api('/api/users/profile', { session: admin2Session });
-    assert.equal(admin2Profile.status, 200);
-    assert.equal(admin2Profile.data.role, 'teacher');
+    assert.equal(admin2Profile.status, 401);
+    const admin2Relogin = await loginUser(admin2);
+    const admin2UsersAfterRelogin = await api('/api/admin/users', { session: admin2Relogin });
+    assert.equal(admin2UsersAfterRelogin.status, 403);
+    const admin2ProfileAfterRelogin = await api('/api/users/profile', { session: admin2Relogin });
+    assert.equal(admin2ProfileAfterRelogin.status, 200);
+    assert.equal(admin2ProfileAfterRelogin.data.role, 'teacher');
 
     // Видаляти адміністраторів не можна; некоректний id → 404
     const admin3 = await registerUser('admin3', 'ITest Admin Three', 'student');
@@ -1326,7 +1366,7 @@ test('T3.1: керування ролями, захист останнього �
     });
     assert.equal(lastAdminDemote.status, 403);
 
-    // Зміна ролі діє без повторного входу; після видалення стара сесія → 401
+    // Зміна ролі інвалідує стару сесію; нова сесія одразу має нові права
     const roleTarget = await registerUser('roleeffect', 'ITest Role Effect', 'student');
     const roleSession = await loginUser(roleTarget);
 
@@ -1345,12 +1385,15 @@ test('T3.1: керування ролями, захист останнього �
     assert.equal(promote.status, 200, JSON.stringify(promote.data));
 
     const profileAfterPromotion = await api('/api/users/profile', { session: roleSession });
-    assert.equal(profileAfterPromotion.status, 200);
-    assert.equal(profileAfterPromotion.data.role, 'teacher');
+    assert.equal(profileAfterPromotion.status, 401);
+    const promotedSession = await loginUser(roleTarget);
+    const promotedProfile = await api('/api/users/profile', { session: promotedSession });
+    assert.equal(promotedProfile.status, 200);
+    assert.equal(promotedProfile.data.role, 'teacher');
 
     const afterPromotion = await api('/api/courses', {
         method: 'POST',
-        session: roleSession,
+        session: promotedSession,
         json: { title: `ITest Promoted Course ${stamp}`, description: '' }
     });
     assert.equal(afterPromotion.status, 201, JSON.stringify(afterPromotion.data));
@@ -1364,10 +1407,10 @@ test('T3.1: керування ролями, захист останнього �
 
     const afterDemotion = await api('/api/courses', {
         method: 'POST',
-        session: roleSession,
+        session: promotedSession,
         json: { title: 'ITest After Demotion', description: '' }
     });
-    assert.equal(afterDemotion.status, 403);
+    assert.equal(afterDemotion.status, 401);
 
     const deleteRoleTarget = await api(`/api/admin/users/${roleTarget.id}`, {
         method: 'DELETE',
@@ -2398,6 +2441,9 @@ test('T3.5: підтвердження email, скидання пароля і S
             json: { token: forgot.data.dev_reset_token, newPassword }
         });
         assert.equal(reset.status, 200, JSON.stringify(reset.data));
+        // Скидання пароля інвалідує активні сесії користувача (T6.1)
+        const staleAfterReset = await api('/api/users/profile', { session });
+        assert.equal(staleAfterReset.status, 401);
         const resetAgain = await api('/api/auth/reset-password', {
             method: 'POST',
             json: { token: forgot.data.dev_reset_token, newPassword: 'Another789' }
@@ -2405,7 +2451,12 @@ test('T3.5: підтвердження email, скидання пароля і S
         assert.equal(resetAgain.status, 400);
         const loginOldPass = await api('/api/auth/login', { method: 'POST', json: { email: newerEmail, password: PASSWORD } });
         assert.equal(loginOldPass.status, 401);
-        const loginNewPass = await api('/api/auth/login', { method: 'POST', json: { email: newerEmail, password: newPassword } });
+        const newPassSession = new Session();
+        const loginNewPass = await api('/api/auth/login', {
+            method: 'POST',
+            session: newPassSession,
+            json: { email: newerEmail, password: newPassword }
+        });
         assert.equal(loginNewPass.status, 200);
 
         const forgot1 = await api('/api/auth/forgot-password', { method: 'POST', json: { email: newerEmail } });
@@ -2420,17 +2471,25 @@ test('T3.5: підтвердження email, скидання пароля і S
 
         const weakChange = await api('/api/users/password', {
             method: 'PUT',
-            session,
+            session: newPassSession,
             json: { currentPassword: newPassword, newPassword: 'abcdef' }
         });
         assert.equal(weakChange.status, 400);
         assert.match(weakChange.data.error, /цифр/);
         const validChange = await api('/api/users/password', {
             method: 'PUT',
-            session,
+            session: newPassSession,
             json: { currentPassword: newPassword, newPassword: 'Changed789!' }
         });
         assert.equal(validChange.status, 200, JSON.stringify(validChange.data));
+        // Зміна пароля також інвалідує попередню сесію (T6.1)
+        const staleAfterChange = await api('/api/users/profile', { session: newPassSession });
+        assert.equal(staleAfterChange.status, 401);
+        const loginChanged = await api('/api/auth/login', {
+            method: 'POST',
+            json: { email: newerEmail, password: 'Changed789!' }
+        });
+        assert.equal(loginChanged.status, 200);
 
         // Налаштований SMTP (тестовий транспорт): dev-токенів немає, листи містять робочі посилання
         const sent = [];
@@ -2782,7 +2841,7 @@ test('T4.1: валідація вхідних даних API повертає 40
     // Сире тіло запиту: некоректний JSON, завеликий payload і непідтримуване кодування
     const badJsonRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await csrfHeaders({ 'Content-Type': 'application/json' }),
         body: '{"email": '
     });
     assert.equal(badJsonRes.status, 400);
@@ -2792,7 +2851,7 @@ test('T4.1: валідація вхідних даних API повертає 40
     const hugeBody = JSON.stringify({ email: 'a'.repeat(1100000), password: 'x' });
     const hugeRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await csrfHeaders({ 'Content-Type': 'application/json' }),
         body: hugeBody
     });
     assert.equal(hugeRes.status, 413);
@@ -2801,7 +2860,7 @@ test('T4.1: валідація вхідних даних API повертає 40
 
     const charsetRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json; charset=iso-8859-1' },
+        headers: await csrfHeaders({ 'Content-Type': 'application/json; charset=iso-8859-1' }),
         body: '{}'
     });
     assert.equal(charsetRes.status, 415);
@@ -2810,7 +2869,10 @@ test('T4.1: валідація вхідних даних API повертає 40
 
     // Без тіла запиту auth-контролери не падають з 500
     for (const endpoint of ['/api/auth/register', '/api/auth/login', '/api/auth/forgot-password']) {
-        const res = await fetch(`${baseUrl}${endpoint}`, { method: 'POST' });
+        const res = await fetch(`${baseUrl}${endpoint}`, {
+            method: 'POST',
+            headers: await csrfHeaders()
+        });
         assert.equal(res.status, 400, `${endpoint} without body`);
         const data = await res.json();
         assert.equal(typeof data.error, 'string');
@@ -3232,4 +3294,694 @@ test('T4.1: перевірка env і відмова старту з небез�
         CORS_ORIGINS: 'https://edu.example'
     });
     assert.equal(safeProduction.status, 0, safeProduction.stderr);
+});
+
+test('T6.1: політика пароля, версія сесії та атрибути cookie', async () => {
+    const authService = require('../services/authService');
+    const jwt = require('jsonwebtoken');
+    const env = require('../config/env');
+
+    // Політика пароля перевіряється і на рівні сервісу, не лише express-validator
+    const serviceWeak = await authService.register({
+        name: 'ITest T61 Service Weak',
+        email: makeEmail('t61serviceweak'),
+        password: 'abcdef',
+        role: 'student'
+    });
+    assert.equal(serviceWeak.status, 400);
+    assert.match(serviceWeak.body.error, /цифр/);
+
+    const tooLong = await api('/api/auth/register', {
+        method: 'POST',
+        json: {
+            name: 'ITest T61 Too Long',
+            email: makeEmail('t61toolong'),
+            password: `a1${'x'.repeat(130)}`,
+            role: 'student'
+        }
+    });
+    assert.equal(tooLong.status, 400);
+
+    const email = makeEmail('t61session');
+    const registerRes = await api('/api/auth/register', {
+        method: 'POST',
+        json: { name: 'ITest T61 Session', email, password: PASSWORD, role: 'student' }
+    });
+    assert.equal(registerRes.status, 201, JSON.stringify(registerRes.data));
+    const userId = registerRes.data.user.id;
+
+    // Після реєстрації token_version = 0; логін виставляє безпечні cookie
+    const jar = new Session();
+    const csrfToken = await fetchCsrfToken(jar);
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Cookie: jar.cookieHeader(),
+            'X-CSRF-Token': csrfToken
+        },
+        body: JSON.stringify({ email, password: PASSWORD }),
+        signal: AbortSignal.timeout(20000)
+    });
+    assert.equal(loginRes.status, 200);
+    const tokenSetCookie = loginRes.headers.getSetCookie().find((cookie) => cookie.startsWith('token='));
+    assert.ok(tokenSetCookie, 'cookie token має бути встановлена');
+    assert.match(tokenSetCookie, /HttpOnly/i);
+    assert.match(tokenSetCookie, /SameSite=Lax/i);
+    assert.match(tokenSetCookie, /Path=\//i);
+    assert.match(tokenSetCookie, /Max-Age=86400/i);
+    jar.absorb(loginRes);
+
+    const decoded = jwt.verify(jar.cookies.get('token'), env.jwtSecret);
+    assert.equal(decoded.id, userId);
+    assert.equal(decoded.tv, 0);
+
+    const profileOk = await api('/api/users/profile', { session: jar });
+    assert.equal(profileOk.status, 200);
+
+    // JWT без версії сесії або з іншою версією відхиляється
+    const legacyToken = jwt.sign({ id: userId, role: 'student' }, env.jwtSecret, { expiresIn: '1h' });
+    const legacyProfile = await fetch(`${baseUrl}/api/users/profile`, {
+        headers: { Cookie: `token=${legacyToken}` },
+        signal: AbortSignal.timeout(20000)
+    });
+    assert.equal(legacyProfile.status, 401);
+
+    const staleVersionToken = jwt.sign({ id: userId, role: 'student', tv: 99 }, env.jwtSecret, { expiresIn: '1h' });
+    const staleVersionProfile = await fetch(`${baseUrl}/api/users/profile`, {
+        headers: { Cookie: `token=${staleVersionToken}` },
+        signal: AbortSignal.timeout(20000)
+    });
+    assert.equal(staleVersionProfile.status, 401);
+
+    // Зміна пароля інкрементує token_version і інвалідує попередню сесію
+    const newPassword = 'Changed456!';
+    const changeRes = await api('/api/users/password', {
+        method: 'PUT',
+        session: jar,
+        json: { currentPassword: PASSWORD, newPassword }
+    });
+    assert.equal(changeRes.status, 200, JSON.stringify(changeRes.data));
+
+    const staleAfterChange = await api('/api/users/profile', { session: jar });
+    assert.equal(staleAfterChange.status, 401);
+
+    const oldPassLogin = await api('/api/auth/login', {
+        method: 'POST',
+        json: { email, password: PASSWORD }
+    });
+    assert.equal(oldPassLogin.status, 401);
+
+    const newJar = new Session();
+    const newLogin = await api('/api/auth/login', {
+        method: 'POST',
+        session: newJar,
+        json: { email, password: newPassword }
+    });
+    assert.equal(newLogin.status, 200);
+    const newDecoded = jwt.verify(newJar.cookies.get('token'), env.jwtSecret);
+    assert.equal(newDecoded.tv, 1);
+
+    const logoutRes = await api('/api/auth/logout', { method: 'POST', session: newJar });
+    assert.equal(logoutRes.status, 200);
+    assert.equal(newJar.cookies.has('token'), false);
+});
+
+test('T6.2: security headers, CSRF, CORS і rate limiting', async () => {
+    const express = require('express');
+    const { createRateLimiter } = require('../middlewares/rateLimit');
+    const { buildConfig } = require('../config/env');
+
+    // Helmet і CSRF-cookie
+    const csrfJar = new Session();
+    const csrfRes = await fetch(`${baseUrl}/api/auth/csrf`, {
+        signal: AbortSignal.timeout(20000)
+    });
+    assert.equal(csrfRes.status, 200);
+    const csrfBody = await csrfRes.json();
+    assert.match(csrfBody.csrfToken, /^[a-f0-9]{64}$/);
+    assert.equal(csrfRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(csrfRes.headers.get('x-powered-by'), null);
+    assert.equal(csrfRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.ok(csrfRes.headers.get('content-security-policy'));
+    const csrfCookie = csrfRes.headers.getSetCookie().find((cookie) => cookie.startsWith('csrf_token='));
+    assert.ok(csrfCookie);
+    assert.match(csrfCookie, /HttpOnly/i);
+    assert.match(csrfCookie, /SameSite=Lax/i);
+    csrfJar.absorb(csrfRes);
+    const csrfToken = csrfJar.cookies.get('csrf_token');
+    assert.equal(csrfToken, csrfBody.csrfToken);
+
+    // POST без CSRF-токена або з чужим токеном відхиляється
+    const loginBody = JSON.stringify({ email: s1.email, password: PASSWORD });
+    const noCsrf = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: `csrf_token=${csrfToken}` },
+        body: loginBody,
+        signal: AbortSignal.timeout(20000)
+    });
+    assert.equal(noCsrf.status, 403);
+    assert.equal((await noCsrf.json()).code, 'CSRF_INVALID');
+
+    const wrongCsrf = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Cookie: `csrf_token=${csrfToken}`,
+            'X-CSRF-Token': 'f'.repeat(64)
+        },
+        body: loginBody,
+        signal: AbortSignal.timeout(20000)
+    });
+    assert.equal(wrongCsrf.status, 403);
+    assert.equal((await wrongCsrf.json()).code, 'CSRF_INVALID');
+
+    const validCsrf = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Cookie: `csrf_token=${csrfToken}`,
+            'X-CSRF-Token': csrfToken
+        },
+        body: loginBody,
+        signal: AbortSignal.timeout(20000)
+    });
+    assert.equal(validCsrf.status, 200);
+
+    // CORS дозволяє лише налаштований origin
+    const allowedOrigin = buildConfig({ NODE_ENV: 'test' }).config.corsOrigins[0];
+    assert.equal(allowedOrigin, 'http://localhost:5173');
+    const corsAllowed = await fetch(`${baseUrl}/api/auth/csrf`, {
+        headers: { Origin: allowedOrigin },
+        signal: AbortSignal.timeout(20000)
+    });
+    assert.equal(corsAllowed.headers.get('access-control-allow-origin'), allowedOrigin);
+    assert.equal(corsAllowed.headers.get('access-control-allow-credentials'), 'true');
+    const corsDenied = await fetch(`${baseUrl}/api/auth/csrf`, {
+        headers: { Origin: 'https://evil.example' },
+        signal: AbortSignal.timeout(20000)
+    });
+    assert.equal(corsDenied.headers.get('access-control-allow-origin'), null);
+
+    // Дефолтні CORS-домени більше не містять production Vercel-адрес
+    const testConfig = buildConfig({ NODE_ENV: 'test' });
+    assert.deepEqual(testConfig.config.corsOrigins, ['http://localhost:5173']);
+    assert.ok(testConfig.config.rateLimit.authMax > 0);
+    assert.ok(testConfig.config.rateLimit.uploadMax > 0);
+
+    const customConfig = buildConfig({
+        NODE_ENV: 'production',
+        DATABASE_URL: 'postgres://user:pass@localhost:5432/edu',
+        JWT_SECRET: 'a'.repeat(48),
+        CORS_ORIGINS: 'https://edu.example',
+        RATE_LIMIT_AUTH_MAX: '7',
+        RATE_LIMIT_UPLOAD_MAX: '9'
+    });
+    assert.deepEqual(customConfig.errors, []);
+    assert.deepEqual(customConfig.config.corsOrigins, ['https://edu.example']);
+    assert.equal(customConfig.config.rateLimit.authMax, 7);
+    assert.equal(customConfig.config.rateLimit.uploadMax, 9);
+
+    // Rate limiter повертає 429 після вичерпання ліміту
+    const limiterApp = express();
+    limiterApp.use(createRateLimiter({
+        windowMs: 60 * 1000,
+        limit: 2,
+        message: 'Занадто багато спроб.'
+    }));
+    limiterApp.get('/ping', (req, res) => res.json({ ok: true }));
+    const limiterServer = limiterApp.listen(0, '127.0.0.1');
+    await new Promise((resolve, reject) => {
+        limiterServer.once('listening', resolve);
+        limiterServer.once('error', reject);
+    });
+    try {
+        const limiterUrl = `http://127.0.0.1:${limiterServer.address().port}/ping`;
+        const first = await fetch(limiterUrl);
+        const second = await fetch(limiterUrl);
+        const third = await fetch(limiterUrl);
+        assert.equal(first.status, 200);
+        assert.equal(second.status, 200);
+        assert.equal(third.status, 429);
+        assert.equal((await third.json()).error, 'Занадто багато спроб.');
+        await Promise.all([first.arrayBuffer(), second.arrayBuffer()]);
+    } finally {
+        limiterServer.closeAllConnections?.();
+        await new Promise((resolve) => limiterServer.close(resolve));
+    }
+});
+
+test('T6.3: санітизація HTML, обмеження довжин і текстовий рендер', async () => {
+    const xssPayload = '<p>Допустимий <strong>текст</strong></p><script>alert(1)</script>'
+        + '<img src="https://example.com/a.png" onerror="alert(2)">'
+        + '<a href="javascript:alert(3)">bad</a>'
+        + '<a href="https://example.com" target="_blank">ok</a>'
+        + '<iframe src="https://evil.example"></iframe><svg onload="alert(4)"></svg>';
+
+    const createdCourse = await api('/api/courses', {
+        method: 'POST',
+        session: t1.session,
+        json: { title: `ITest T63 Course ${stamp}`, description: xssPayload }
+    });
+    assert.equal(createdCourse.status, 201, JSON.stringify(createdCourse.data));
+    const course = createdCourse.data.course;
+    assert.match(course.description, /<p>Допустимий <strong>текст<\/strong><\/p>/);
+    assert.equal(course.description.includes('<script'), false);
+    assert.equal(course.description.includes('alert(1)'), false);
+    assert.equal(course.description.includes('onerror'), false);
+    assert.equal(course.description.includes('javascript:'), false);
+    assert.equal(course.description.includes('<iframe'), false);
+    assert.equal(course.description.includes('<svg'), false);
+    assert.match(course.description, /href="https:\/\/example\.com"/);
+    assert.match(course.description, /rel="noopener noreferrer"/);
+
+    const fetchedCourse = await api(`/api/courses/${course.id}`, { session: t1.session });
+    assert.equal(fetchedCourse.status, 200);
+    assert.equal(fetchedCourse.data.description, course.description);
+
+    const updatedCourse = await api(`/api/courses/${course.id}`, {
+        method: 'PUT',
+        session: t1.session,
+        json: { description: '<p>Оновлено</p><img src="x" onerror="alert(5)">' }
+    });
+    assert.equal(updatedCourse.status, 200, JSON.stringify(updatedCourse.data));
+    assert.equal(updatedCourse.data.course.description.includes('onerror'), false);
+    assert.match(updatedCourse.data.course.description, /<p>Оновлено<\/p>/);
+
+    const longCourseTitle = await api('/api/courses', {
+        method: 'POST',
+        session: t1.session,
+        json: { title: 'a'.repeat(256), description: '' }
+    });
+    assert.equal(longCourseTitle.status, 400);
+    const longCourseDescription = await api('/api/courses', {
+        method: 'POST',
+        session: t1.session,
+        json: { title: `ITest T63 Long Course ${stamp}`, description: 'd'.repeat(50001) }
+    });
+    assert.equal(longCourseDescription.status, 400);
+
+    const createdAssignment = await api(`/api/courses/${course.id}/assignments`, {
+        method: 'POST',
+        session: t1.session,
+        form: makeForm({
+            title: 'ITest T63 Assignment',
+            description: '<p>Опис завдання</p><script>alert(6)</script><img src="x" onerror="alert(7)">',
+            due_date: '2027-12-31'
+        })
+    });
+    assert.equal(createdAssignment.status, 201, JSON.stringify(createdAssignment.data));
+    const assignment = createdAssignment.data.assignment;
+    assert.match(assignment.description, /<p>Опис завдання<\/p>/);
+    assert.equal(assignment.description.includes('<script'), false);
+    assert.equal(assignment.description.includes('onerror'), false);
+
+    const longAssignmentTitle = await api(`/api/courses/${course.id}/assignments`, {
+        method: 'POST',
+        session: t1.session,
+        form: makeForm({ title: 't'.repeat(256), description: '', due_date: '2027-12-31' })
+    });
+    assert.equal(longAssignmentTitle.status, 400);
+    const longAssignmentDescription = await api(`/api/courses/${course.id}/assignments`, {
+        method: 'POST',
+        session: t1.session,
+        form: makeForm({
+            title: 'ITest T63 Long Assignment',
+            description: 'd'.repeat(50001),
+            due_date: '2027-12-31'
+        })
+    });
+    assert.equal(longAssignmentDescription.status, 400);
+
+    const createdQuiz = await api(`/api/quizzes/course/${course.id}`, {
+        method: 'POST',
+        session: t1.session,
+        json: {
+            title: 'ITest T63 Quiz',
+            description: '<p>Опис тесту</p><img src="x" onerror="alert(8)">',
+            questions: [{ question_text: '1+1?', options: ['2', '3'], correct_option_index: 0 }]
+        }
+    });
+    assert.equal(createdQuiz.status, 201, JSON.stringify(createdQuiz.data));
+    const fetchedQuiz = await api(`/api/quizzes/${createdQuiz.data.quizId}`, { session: t1.session });
+    assert.equal(fetchedQuiz.status, 200);
+    assert.match(fetchedQuiz.data.description, /<p>Опис тесту<\/p>/);
+    assert.equal(fetchedQuiz.data.description.includes('onerror'), false);
+
+    const quizUpdate = await api(`/api/quizzes/${createdQuiz.data.quizId}`, {
+        method: 'PUT',
+        session: t1.session,
+        json: { description: '<p>Новий опис</p><script>alert(9)</script>' }
+    });
+    assert.equal(quizUpdate.status, 200, JSON.stringify(quizUpdate.data));
+    assert.match(quizUpdate.data.quiz.description, /<p>Новий опис<\/p>/);
+    assert.equal(quizUpdate.data.quiz.description.includes('<script'), false);
+
+    const quizLongTitle = await api(`/api/quizzes/course/${course.id}`, {
+        method: 'POST',
+        session: t1.session,
+        json: {
+            title: 'q'.repeat(256),
+            description: '',
+            questions: [{ question_text: '1+1?', options: ['2', '3'], correct_option_index: 0 }]
+        }
+    });
+    assert.equal(quizLongTitle.status, 400);
+    const quizLongQuestion = await api(`/api/quizzes/course/${course.id}`, {
+        method: 'POST',
+        session: t1.session,
+        json: {
+            title: 'ITest T63 Long Question',
+            description: '',
+            questions: [{ question_text: 'q'.repeat(2001), options: ['2', '3'], correct_option_index: 0 }]
+        }
+    });
+    assert.equal(quizLongQuestion.status, 400);
+    const quizLongOption = await api(`/api/quizzes/course/${course.id}`, {
+        method: 'POST',
+        session: t1.session,
+        json: {
+            title: 'ITest T63 Long Option',
+            description: '',
+            questions: [{ question_text: '1+1?', options: ['o'.repeat(1001), '3'], correct_option_index: 0 }]
+        }
+    });
+    assert.equal(quizLongOption.status, 400);
+    const quizLongDescription = await api(`/api/quizzes/course/${course.id}`, {
+        method: 'POST',
+        session: t1.session,
+        json: {
+            title: 'ITest T63 Long Description',
+            description: 'd'.repeat(50001),
+            questions: [{ question_text: '1+1?', options: ['2', '3'], correct_option_index: 0 }]
+        }
+    });
+    assert.equal(quizLongDescription.status, 400);
+
+    // Коментар зберігається й повертається як текст (React рендерить його як текст, не HTML)
+    const rawComment = '<script>alert(10)</script> & <b>bold</b>';
+    const commentRes = await api(`/api/assignments/${assignment.id}/comments`, {
+        method: 'POST',
+        session: t1.session,
+        json: { text: rawComment }
+    });
+    assert.equal(commentRes.status, 201, JSON.stringify(commentRes.data));
+    assert.equal(commentRes.data.comment.text, rawComment);
+    const commentsList = await api(`/api/courses/${course.id}/comments`, { session: t1.session });
+    assert.equal(commentsList.status, 200);
+    assert.equal(commentsList.data.find((item) => item.id === commentRes.data.comment.id).text, rawComment);
+});
+
+test('T6.4: уніфіковані ліміти/типи завантажень, безпечна віддача та очищення файлів', async () => {
+    const {
+        MATERIAL_MAX_SIZE_BYTES,
+        SUBMISSION_MAX_SIZE_BYTES,
+        AVATAR_MAX_SIZE_BYTES
+    } = require('../config/cloudinary');
+    assert.equal(MATERIAL_MAX_SIZE_BYTES, 10 * 1024 * 1024);
+    assert.equal(SUBMISSION_MAX_SIZE_BYTES, 5 * 1024 * 1024);
+    assert.equal(AVATAR_MAX_SIZE_BYTES, 2 * 1024 * 1024);
+
+    const teacher = await registerUser('t64teacher', 'ITest T64 Teacher', 'teacher');
+    const teacherSession = await loginUser(teacher);
+    const student = await registerUser('t64student', 'ITest T64 Student', 'student');
+    const studentSession = await loginUser(student);
+
+    const courseRes = await api('/api/courses', {
+        method: 'POST',
+        session: teacherSession,
+        json: { title: `ITest T64 Course ${stamp}`, description: '' }
+    });
+    assert.equal(courseRes.status, 201, JSON.stringify(courseRes.data));
+    const course = courseRes.data.course;
+    const enrollRes = await api(`/api/courses/${course.id}/enroll`, {
+        method: 'POST',
+        session: studentSession
+    });
+    assert.equal(enrollRes.status, 201, JSON.stringify(enrollRes.data));
+
+    const assignmentRes = await api(`/api/courses/${course.id}/assignments`, {
+        method: 'POST',
+        session: teacherSession,
+        form: makeForm({ title: 'ITest T64 Work', description: 'x', due_date: '2027-12-31' })
+    });
+    assert.equal(assignmentRes.status, 201, JSON.stringify(assignmentRes.data));
+    const assignment = assignmentRes.data.assignment;
+
+    const uploadsBeforeInvalid = uploadListing().length;
+    const invalidFiles = [
+        { name: 'evil.html', content: '<html></html>', type: 'text/html' },
+        { name: 'script.js', content: 'alert(1)', type: 'application/javascript' },
+        { name: 'shell.php', content: '<?php echo 1;', type: 'application/x-php' },
+        { name: 'vector.svg', content: '<svg></svg>', type: 'image/svg+xml' },
+        { name: 'archive.exe', content: 'MZ', type: 'application/octet-stream' },
+        { name: 'double.pdf.exe', content: 'MZ', type: 'application/pdf' },
+        { name: 'double.html.zip', content: 'PK', type: 'application/zip' },
+        { name: 'disguised.pdf', content: 'not a pdf', type: 'image/png' }
+    ];
+    for (const file of invalidFiles) {
+        const res = await api(`/api/courses/${course.id}/assignments`, {
+            method: 'POST',
+            session: teacherSession,
+            form: makeForm(
+                { title: `ITest T64 Bad ${file.name}`, description: 'x', due_date: '2027-12-31' },
+                { field: 'file', ...file }
+            )
+        });
+        assert.equal(res.status, 400, `invalid material ${file.name}: ${JSON.stringify(res.data)}`);
+        assert.equal(typeof res.data.error, 'string');
+    }
+    for (const file of [
+        { name: 'page.html', content: '<html></html>', type: 'text/html' },
+        { name: 'run.exe', content: 'MZ', type: 'application/octet-stream' },
+        { name: 'double.html.pdf', content: 'x', type: 'application/pdf' }
+    ]) {
+        const res = await api(`/api/assignments/${assignment.id}/submit`, {
+            method: 'POST',
+            session: studentSession,
+            form: makeForm({}, { field: 'file', ...file })
+        });
+        assert.equal(res.status, 400, `invalid submission ${file.name}: ${JSON.stringify(res.data)}`);
+    }
+    assert.equal(uploadListing().length, uploadsBeforeInvalid);
+
+    const oversizedMaterial = await api(`/api/courses/${course.id}/assignments`, {
+        method: 'POST',
+        session: teacherSession,
+        form: makeForm(
+            { title: 'ITest T64 Big Material', description: 'x', due_date: '2027-12-31' },
+            {
+                field: 'file',
+                name: 'big-material.pdf',
+                content: Buffer.alloc(MATERIAL_MAX_SIZE_BYTES + 1, 0),
+                type: 'application/pdf'
+            }
+        )
+    });
+    assert.equal(oversizedMaterial.status, 400);
+    assert.match(oversizedMaterial.data.error, /10 МБ/);
+
+    const oversizedSubmission = await api(`/api/assignments/${assignment.id}/submit`, {
+        method: 'POST',
+        session: studentSession,
+        form: makeForm({}, {
+            field: 'file',
+            name: 'big-work.pdf',
+            content: Buffer.alloc(SUBMISSION_MAX_SIZE_BYTES + 1, 0),
+            type: 'application/pdf'
+        })
+    });
+    assert.equal(oversizedSubmission.status, 400);
+    assert.match(oversizedSubmission.data.error, /5 МБ/);
+    assert.equal(uploadListing().length, uploadsBeforeInvalid);
+
+    // Валідний матеріал віддається з безпечними заголовками
+    const materialRes = await api(`/api/courses/${course.id}/assignments`, {
+        method: 'POST',
+        session: teacherSession,
+        form: makeForm(
+            { title: 'ITest T64 Material', description: 'pdf', due_date: '2027-12-31' },
+            { field: 'file', name: 'lesson.PDF', content: '%PDF-1.4 test', type: 'application/pdf' }
+        )
+    });
+    assert.equal(materialRes.status, 201, JSON.stringify(materialRes.data));
+    const materialUrl = materialRes.data.assignment.file_url;
+    assert.match(materialUrl, /^\/uploads\/[A-Za-z0-9._-]+\.pdf$/);
+    trackUpload(materialUrl);
+    assert.equal(fs.existsSync(path.join(UPLOADS_DIR, path.basename(materialUrl))), true);
+
+    const servedMaterial = await fetch(`${baseUrl}${materialUrl}`);
+    assert.equal(servedMaterial.status, 200);
+    assert.equal(servedMaterial.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(servedMaterial.headers.get('content-disposition') || '', /^attachment;/);
+    assert.match(servedMaterial.headers.get('content-type') || '', /^application\/pdf/);
+    assert.match(servedMaterial.headers.get('content-security-policy') || '', /sandbox/);
+    await servedMaterial.arrayBuffer();
+
+    // Повторна здача роботи прибирає попередній файл студента
+    const firstSubmit = await api(`/api/assignments/${assignment.id}/submit`, {
+        method: 'POST',
+        session: studentSession,
+        form: makeForm({}, { field: 'file', name: 'first.txt', content: 'first work', type: 'text/plain' })
+    });
+    assert.equal(firstSubmit.status, 200, JSON.stringify(firstSubmit.data));
+    const firstUrl = firstSubmit.data.submission.file_url;
+    trackUpload(firstUrl);
+    const firstPath = path.join(UPLOADS_DIR, path.basename(firstUrl));
+    assert.equal(fs.existsSync(firstPath), true);
+
+    const secondSubmit = await api(`/api/assignments/${assignment.id}/submit`, {
+        method: 'POST',
+        session: studentSession,
+        form: makeForm({}, { field: 'file', name: 'second.txt', content: 'second work', type: 'text/plain' })
+    });
+    assert.equal(secondSubmit.status, 200, JSON.stringify(secondSubmit.data));
+    const secondUrl = secondSubmit.data.submission.file_url;
+    trackUpload(secondUrl);
+    assert.notEqual(secondUrl, firstUrl);
+    assert.equal(fs.existsSync(firstPath), false);
+    assert.equal(fs.existsSync(path.join(UPLOADS_DIR, path.basename(secondUrl))), true);
+
+    // Видалення користувача адміністратором прибирає його аватар і файли робіт
+    const cleanupUser = await registerUser('t64cleanup', 'ITest T64 Cleanup', 'student');
+    const cleanupSession = await loginUser(cleanupUser);
+    const minimalPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+    );
+    const avatarRes = await api('/api/users/avatar', {
+        method: 'POST',
+        session: cleanupSession,
+        form: makeForm({}, { field: 'avatar', name: 'avatar.png', content: minimalPng, type: 'image/png' })
+    });
+    assert.equal(avatarRes.status, 200, JSON.stringify(avatarRes.data));
+    trackUpload(avatarRes.data.avatar_url);
+    const avatarPath = path.join(UPLOADS_DIR, path.basename(avatarRes.data.avatar_url));
+    assert.equal(fs.existsSync(avatarPath), true);
+
+    const cleanupEnroll = await api(`/api/courses/${course.id}/enroll`, {
+        method: 'POST',
+        session: cleanupSession
+    });
+    assert.equal(cleanupEnroll.status, 201, JSON.stringify(cleanupEnroll.data));
+    const cleanupSubmit = await api(`/api/assignments/${assignment.id}/submit`, {
+        method: 'POST',
+        session: cleanupSession,
+        form: makeForm({}, { field: 'file', name: 'cleanup.txt', content: 'cleanup', type: 'text/plain' })
+    });
+    assert.equal(cleanupSubmit.status, 200, JSON.stringify(cleanupSubmit.data));
+    trackUpload(cleanupSubmit.data.submission.file_url);
+    const cleanupFilePath = path.join(UPLOADS_DIR, path.basename(cleanupSubmit.data.submission.file_url));
+    assert.equal(fs.existsSync(cleanupFilePath), true);
+
+    const deleteUserRes = await api(`/api/admin/users/${cleanupUser.id}`, {
+        method: 'DELETE',
+        session: adminSession
+    });
+    assert.equal(deleteUserRes.status, 200, JSON.stringify(deleteUserRes.data));
+    assert.equal(fs.existsSync(avatarPath), false);
+    assert.equal(fs.existsSync(cleanupFilePath), false);
+});
+
+test('T6.5: журнал адмін-аудиту та перевірка прав на admin-маршрутах', async () => {
+    const adminEndpoints = [
+        ['GET', '/api/admin/users'],
+        ['GET', '/api/admin/audit-logs'],
+        ['PUT', '/api/admin/users/999999999/role', { role: 'teacher' }],
+        ['DELETE', '/api/admin/users/999999999'],
+        ['DELETE', '/api/admin/courses/999999999']
+    ];
+    for (const [method, pathname, json] of adminEndpoints) {
+        const unauth = await api(pathname, { method, json });
+        assert.equal(unauth.status, 401, `unauth ${method} ${pathname}`);
+        const asTeacher = await api(pathname, { method, session: t1.session, json });
+        assert.equal(asTeacher.status, 403, `teacher ${method} ${pathname}`);
+        const asStudent = await api(pathname, { method, session: s1.session, json });
+        assert.equal(asStudent.status, 403, `student ${method} ${pathname}`);
+    }
+
+    const tempUser = await registerUser('t65role', 'ITest T65 Role', 'student');
+    const invalidRole = await api(`/api/admin/users/${tempUser.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { role: 'superadmin' }
+    });
+    assert.equal(invalidRole.status, 400);
+    const missingRole = await api(`/api/admin/users/${tempUser.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: {}
+    });
+    assert.equal(missingRole.status, 400);
+
+    const selfRole = await api(`/api/admin/users/${admin.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { role: 'teacher' }
+    });
+    assert.equal(selfRole.status, 403);
+    const selfDelete = await api(`/api/admin/users/${admin.id}`, {
+        method: 'DELETE',
+        session: adminSession
+    });
+    assert.equal(selfDelete.status, 403);
+
+    const promote = await api(`/api/admin/users/${tempUser.id}/role`, {
+        method: 'PUT',
+        session: adminSession,
+        json: { role: 'teacher' }
+    });
+    assert.equal(promote.status, 200, JSON.stringify(promote.data));
+
+    const logsRes = await api('/api/admin/audit-logs?limit=50', { session: adminSession });
+    assert.equal(logsRes.status, 200);
+    assert.ok(Array.isArray(logsRes.data));
+    const roleLog = logsRes.data.find((log) => log.action === 'user.role.update' && log.target_id === tempUser.id);
+    assert.ok(roleLog, 'audit log user.role.update має існувати');
+    assert.equal(roleLog.actor_id, admin.id);
+    assert.equal(roleLog.actor_email, admin.email);
+    assert.equal(roleLog.actor_role, 'admin');
+    assert.equal(roleLog.target_type, 'user');
+    assert.equal(roleLog.details.old_role, 'student');
+    assert.equal(roleLog.details.new_role, 'teacher');
+    assert.equal(roleLog.details.email, tempUser.email);
+    assert.ok(roleLog.created_at);
+    for (let i = 1; i < logsRes.data.length; i++) {
+        assert.ok(new Date(logsRes.data[i - 1].created_at) >= new Date(logsRes.data[i].created_at));
+    }
+    const limitedLogs = await api('/api/admin/audit-logs?limit=2', { session: adminSession });
+    assert.equal(limitedLogs.status, 200);
+    assert.equal(limitedLogs.data.length, 2);
+
+    const deleteUserRes = await api(`/api/admin/users/${tempUser.id}`, {
+        method: 'DELETE',
+        session: adminSession
+    });
+    assert.equal(deleteUserRes.status, 200, JSON.stringify(deleteUserRes.data));
+    const logsAfterDelete = await api('/api/admin/audit-logs?limit=20', { session: adminSession });
+    const deleteLog = logsAfterDelete.data.find((log) => log.action === 'user.delete' && log.target_id === tempUser.id);
+    assert.ok(deleteLog, 'audit log user.delete має існувати');
+    assert.equal(deleteLog.actor_email, admin.email);
+    assert.equal(deleteLog.details.email, tempUser.email);
+    assert.equal(deleteLog.details.role, 'teacher');
+
+    const tempCourseRes = await api('/api/courses', {
+        method: 'POST',
+        session: t1.session,
+        json: { title: `ITest T65 Delete ${stamp}`, description: '' }
+    });
+    assert.equal(tempCourseRes.status, 201, JSON.stringify(tempCourseRes.data));
+    const tempCourse = tempCourseRes.data.course;
+    const deleteCourseRes = await api(`/api/admin/courses/${tempCourse.id}`, {
+        method: 'DELETE',
+        session: adminSession
+    });
+    assert.equal(deleteCourseRes.status, 200, JSON.stringify(deleteCourseRes.data));
+    const logsAfterCourse = await api('/api/admin/audit-logs?limit=20', { session: adminSession });
+    const courseLog = logsAfterCourse.data.find((log) => log.action === 'course.delete' && log.target_id === tempCourse.id);
+    assert.ok(courseLog, 'audit log course.delete має існувати');
+    assert.equal(courseLog.actor_email, admin.email);
+    assert.equal(courseLog.target_type, 'course');
+    assert.equal(courseLog.details.title, tempCourse.title);
+    assert.equal(courseLog.details.teacher_id, t1.id);
 });

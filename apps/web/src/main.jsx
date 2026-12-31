@@ -19,6 +19,9 @@ const PUBLIC_PATHS = [
   '/verify-certificate'
 ];
 
+const SAFE_METHODS = new Set(['get', 'head', 'options']);
+let csrfToken = null;
+
 function isPublicPath(pathname) {
   return PUBLIC_PATHS.some((publicPath) => (
     pathname === publicPath
@@ -26,11 +29,53 @@ function isPublicPath(pathname) {
   ));
 }
 
+async function ensureCsrfToken(force = false) {
+  if (csrfToken && !force) return csrfToken;
+  const response = await axios.get('/api/auth/csrf');
+  csrfToken = response.data?.csrfToken || null;
+  return csrfToken;
+}
+
+function setCsrfHeader(config, token) {
+  if (!config.headers) config.headers = {};
+  if (typeof config.headers.set === 'function') {
+    config.headers.set('X-CSRF-Token', token);
+  } else {
+    config.headers['X-CSRF-Token'] = token;
+  }
+}
+
+axios.interceptors.request.use(async (config) => {
+  const method = String(config.method || 'get').toLowerCase();
+  if (!SAFE_METHODS.has(method)) {
+    const token = await ensureCsrfToken();
+    if (token) setCsrfHeader(config, token);
+  }
+  return config;
+});
+
 axios.interceptors.response.use(
   (response) => {
     return response;
   },
-  (error) => {
+  async (error) => {
+    const config = error.config;
+    if (
+      error.response
+      && error.response.status === 403
+      && error.response.data?.code === 'CSRF_INVALID'
+      && config
+      && !config._csrfRetry
+    ) {
+      config._csrfRetry = true;
+      try {
+        const token = await ensureCsrfToken(true);
+        if (token) setCsrfHeader(config, token);
+        return axios(config);
+      } catch {
+        // Повертаємо початкову помилку нижче.
+      }
+    }
     if (error.response && error.response.status === 401) {
       localStorage.removeItem('user');
       if (!isPublicPath(window.location.pathname)) {
@@ -40,6 +85,10 @@ axios.interceptors.response.use(
     return Promise.reject(error);
   }
 );
+
+ensureCsrfToken().catch(() => {
+  // Токен буде отримано перед першим небезпечним запитом.
+});
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>

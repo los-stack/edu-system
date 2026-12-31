@@ -6,7 +6,8 @@ const authMiddleware = require('../middlewares/authMiddleware');
 const roleMiddleware = require('../middlewares/roleMiddleware');
 const requireCourseOwner = require('../middlewares/courseOwnerMiddleware');
 const validate = require('../middlewares/validate');
-const { uploadAssignmentFile } = require('../config/cloudinary');
+const { uploadMaterialFile } = require('../config/cloudinary');
+const { uploadLimiter } = require('../middlewares/rateLimit');
 const courseController = require('../controllers/courseController');
 
 const router = express.Router();
@@ -41,7 +42,7 @@ router.put('/:id', authMiddleware, roleMiddleware, requireCourseOwner, courseBod
 router.delete('/:id', authMiddleware, roleMiddleware, requireCourseOwner, courseController.deleteCourse);
 
 router.post('/:id/enroll', authMiddleware, courseController.enroll);
-router.post('/:id/assignments', authMiddleware, roleMiddleware, requireCourseOwner, uploadAssignmentFile, courseController.createAssignment);
+router.post('/:id/assignments', authMiddleware, roleMiddleware, requireCourseOwner, uploadLimiter, uploadMaterialFile, courseController.createAssignment);
 router.get('/:id/assignments', authMiddleware, courseController.listAssignments);
 
 router.get('/:id/students', authMiddleware, requireCourseOwner, courseController.listStudents);

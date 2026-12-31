@@ -17,6 +17,8 @@
     "db:reset": "node scripts/local-db.js reset --yes",
     "smoke": "node scripts/baseline-smoke.js",
     "test:api": "npm --prefix apps/api test",
+    "test:web": "npm --prefix apps/web test",
+    "test:e2e": "npm --prefix apps/web run test:e2e",
     "dev:api": "npm --prefix apps/api run dev",
     "dev:web": "npm --prefix apps/web run dev",
     "start:api": "npm --prefix apps/api start",

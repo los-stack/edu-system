@@ -15,6 +15,10 @@ function Register() {
     const handleSubmit = async (e) => {
         e.preventDefault();
         setError('');
+        if (password.length < 6 || password.length > 128 || !/\d/.test(password)) {
+            setError('Пароль має містити від 6 до 128 символів і хоча б одну цифру.');
+            return;
+        }
         setIsLoading(true);
         try {
             const response = await axios.post('/api/auth/register', { name, email, password, role });
@@ -131,6 +135,7 @@ function Register() {
                                         onChange={(e) => setPassword(e.target.value)}
                                         required
                                         minLength="6"
+                                        maxLength="128"
                                         pattern="(?=.*\d).{6,}"
                                         title="Мінімум 6 символів і хоча б одна цифра"
                                         disabled={isLoading}

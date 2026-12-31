@@ -172,13 +172,20 @@ function Profile() {
             setPasswordError(message);
             return toast.error(message);
         }
+        if (newPassword.length < 6 || newPassword.length > 128 || !/\d/.test(newPassword)) {
+            const message = 'Пароль має містити від 6 до 128 символів і хоча б одну цифру';
+            setPasswordError(message);
+            return toast.error(message);
+        }
         setIsSavingPassword(true);
         try {
             await axios.put('/api/users/password', { currentPassword, newPassword });
-            toast.success('Пароль успішно змінено!');
+            toast.success('Пароль успішно змінено! Увійдіть знову з новим паролем.');
             setCurrentPassword('');
             setNewPassword('');
             setConfirmPassword('');
+            localStorage.removeItem('user');
+            navigate('/');
         } catch (error) {
             const message = error.response?.data?.error || 'Помилка при зміні пароля';
             setPasswordError(message);
@@ -404,6 +411,7 @@ function Profile() {
                                         onChange={(e) => setNewPassword(e.target.value)}
                                         required
                                         minLength="6"
+                                        maxLength="128"
                                         pattern="(?=.*\d).{6,}"
                                         title="Мінімум 6 символів і хоча б одна цифра"
                                         autoComplete="new-password"

@@ -19,8 +19,8 @@ function ResetPassword() {
             setError('Паролі не співпадають.');
             return;
         }
-        if (newPassword.length < 6 || !/\d/.test(newPassword)) {
-            setError('Пароль має містити мінімум 6 символів і хоча б одну цифру.');
+        if (newPassword.length < 6 || newPassword.length > 128 || !/\d/.test(newPassword)) {
+            setError('Пароль має містити від 6 до 128 символів і хоча б одну цифру.');
             return;
         }
         setIsLoading(true);
@@ -84,6 +84,7 @@ function ResetPassword() {
                                     onChange={(e) => setNewPassword(e.target.value)}
                                     required
                                     minLength="6"
+                                    maxLength="128"
                                     pattern="(?=.*\d).{6,}"
                                     title="Мінімум 6 символів і хоча б одна цифра"
                                     disabled={isLoading}

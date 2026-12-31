@@ -17,7 +17,7 @@ const login = asyncHandler(async (req, res) => {
     if (result.token) {
         res.cookie('token', result.token, {
             ...authService.cookieOptions(),
-            maxAge: 24 * 60 * 60 * 1000
+            maxAge: authService.TOKEN_TTL_SECONDS * 1000
         });
     }
     return res.status(result.status).json(result.body);

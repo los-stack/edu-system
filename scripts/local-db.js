@@ -29,7 +29,7 @@ const DB_NAME = process.env.LOCAL_DB_NAME || 'edu_system_dev';
 const EXPECTED_TABLES = [
   'users', 'courses', 'enrollments', 'assignments', 'submissions', 'grades',
   'comments', 'notifications', 'quizzes', 'questions', 'answers', 'quiz_results',
-  'user_tokens', 'grade_history', 'certificates', 'schema_migrations'
+  'user_tokens', 'grade_history', 'certificates', 'admin_audit_log', 'schema_migrations'
 ];
 
 const EXPECTED_INDEXES = [
@@ -38,13 +38,14 @@ const EXPECTED_INDEXES = [
   'notifications_user_created_at_idx', 'quizzes_course_id_idx', 'questions_quiz_id_idx',
   'answers_question_id_idx', 'quiz_results_student_id_idx', 'user_tokens_user_id_idx',
   'grade_history_grade_id_idx', 'certificates_course_id_idx',
-  'certificates_student_id_idx', 'certificates_active_course_student_idx'
+  'certificates_student_id_idx', 'certificates_active_course_student_idx',
+  'idx_admin_audit_log_created_at', 'idx_admin_audit_log_actor_id'
 ];
 
 const EXPECTED_CONSTRAINTS = {
-  p: 16,
+  p: 17,
   u: 7,
-  f: 25,
+  f: 26,
   c: 6
 };
 

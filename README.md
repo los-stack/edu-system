@@ -17,12 +17,15 @@ edu-system/
 ├── apps/
 │   ├── api/                   # Express REST API, схема БД, завантаження файлів
 │   └── web/                   # React SPA (Vite)
+│   │   └── e2e/               # Playwright E2E-сценарії
 ├── scripts/
 │   ├── local-db.js            # керування локальним кластером PostgreSQL
 │   ├── migrate.js             # SQL-міграції (up/status/down)
 │   ├── setup-env.js           # генерація локальних .env
+│   ├── test-db.js             # створення/міграція/видалення тестової БД
+│   ├── run-e2e.js             # запуск E2E на ізольованій БД
 │   └── baseline-smoke.js      # smoke-перевірка API
-├── .github/workflows/ci.yml   # lint, build, перевірка синтаксису API
+├── .github/workflows/ci.yml   # lint, build, тести API/web/E2E, audit
 ├── LICENSE                    # MIT
 ├── package.json               # єдині команди запуску з кореня
 └── README.md
@@ -48,7 +51,7 @@ npm run setup
 Що робить `npm run setup`:
 
 - створює ізольований локальний кластер PostgreSQL у `.local/pgdata` на `localhost:5433` (не змінює системну службу на порту 5432);
-- створює базу `edu_system_dev` і застосовує SQL-міграції з `apps/api/database/migrations` (15 таблиць проєкту + службова `schema_migrations`, індекси, обмеження);
+- створює базу `edu_system_dev` і застосовує SQL-міграції з `apps/api/database/migrations` (17 таблиць проєкту + службова `schema_migrations`, індекси, обмеження);
 - генерує випадкові облікові дані БД і `JWT_SECRET`, створює `apps/api/.env` та `apps/web/.env` (файли ігноруються Git);
 - перевіряє наявність таблиць, індексів і обмежень.
 
@@ -86,7 +89,10 @@ npm run dev:web
 | `npm run migrate:status` | Показати стан міграцій (applied/pending) |
 | `npm run migrate:down` | Відкотити останню міграцію (для baseline потрібно `npm run migrate:down -- --yes`; деструктивно) |
 | `npm run smoke` | Smoke-перевірка API для трьох ролей (потрібен запущений API; тестові дані прибираються) |
-| `npm run test:api` | Інтеграційні тести API (Node test runner; потрібна запущена локальна БД) |
+| `npm run test:api` | Інтеграційні тести API на ізольованій тестовій БД (Node test runner; потрібна запущена локальна БД) |
+| `npm run test:web` | Компонентні тести frontend (Vitest + React Testing Library; API замокано) |
+| `npm run test:e2e` | Наскрізні E2E-сценарії (Playwright; сам піднімає API/Vite на тестовій БД) |
+| `npm --prefix apps/web run test:coverage` | Тести frontend із звітом покриття V8 |
 | `npm run lint` | ESLint для `apps/web` |
 | `npm run build` | Production-збірка `apps/web` |
 
@@ -121,6 +127,7 @@ npm run migrate:down     # відкотити останню міграцію (�
 | `FRONTEND_URL` | `http://localhost:5173` | База для посилань у листах (підтвердження email, скидання пароля, сповіщення) |
 | `CORS_ORIGINS` | `http://localhost:5173` | Дозволені origin через кому; у production обов’язково задайте явний список |
 | `TRUST_PROXY` | `1` | Кількість проксі-хопів для Express `trust proxy`; `false` — не довіряти `X-Forwarded-*` |
+| `RATE_LIMIT_AUTH_MAX` / `RATE_LIMIT_UPLOAD_MAX` | типово `200`/`300` (production — `30`/`60`) | Максимум запитів на IP за вікно (auth — 15 хв, upload — 60 хв); у тестах — `10000` |
 | `CLOUDINARY_*` | відсутні | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` — потрібні для production-завантажень (див. `.env.example`) |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | відсутні | SMTP-сервер для листів; без `SMTP_HOST` листи локально не надсилаються |
 | `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | відсутні | Облікові дані та відправник листів |
@@ -145,12 +152,20 @@ npm run migrate:down     # відкотити останню міграцію (�
 ```powershell
 npm run lint
 npm run build
-node --check apps/api/server.js
 npm run test:api   # потрібна запущена локальна БД (npm run db:status)
+npm run test:web
+npm run test:e2e   # потрібні запущена локальна БД і встановлений Chromium (див. нижче)
 npm run smoke      # потрібні запущені API і локальна БД
 ```
 
-`npm run test:api` запускає інтеграційний набір Node test runner: піднімає Express у процесі на випадковому порту, працює з локальною БД і прибирає тестові дані (email-префікс `itest.`) після завершення. `npm run smoke` — димова перевірка основних сценаріїв API для трьох ролей; вона потребує запущених API й локальної БД і також прибирає тестові дані.
+### Тести
+
+- **`npm run test:api`** — інтеграційні тести Node test runner. Автоматично створює свіжу БД `<назва>_test` (для `edu_system_dev` — `edu_system_dev_test`), застосовує міграції, запускає Express у процесі на випадковому порту, перевіряє покриття критичних шарів (`controllers/`, `services/`, `routes/`, `middlewares/`, `utils/`; пороги 70% lines/functions, 60% branches) і видаляє тестову БД. Робоча БД з `DATABASE_URL` не використовується; `KEEP_TEST_DB=1` залишає тестову БД для налагодження. Адресу можна перевизначити через `TEST_DATABASE_URL` (назва має закінчуватися на `_test`).
+- **`npm run test:web`** — компонентні тести Vitest + React Testing Library (`apps/web/src/**/*.test.jsx`) для авторизації, `ProtectedRoute`, профілю та перевірки сертифіката; запити до API замокані, реальний backend не потрібен. Покриття: `npm --prefix apps/web run test:coverage`.
+- **`npm run test:e2e`** — Playwright-сценарії (`apps/web/e2e/`) для студента, викладача, адміністратора й розмежування доступу. Скрипт `scripts/run-e2e.js` створює ізольовану БД `<назва>_e2e_test` (для `edu_system_dev` — `edu_system_dev_e2e_test`), піднімає API та Vite на вільних локальних портах, а після прогону зупиняє сервери, видаляє тестову БД і нові файли в `apps/api/uploads`. Потрібна запущена локальна БД (`npm run db:start`). Перед першим запуском один раз встановіть браузер: `npm --prefix apps/web exec -- playwright install chromium` (у Linux CI — `npx playwright install --with-deps chromium`). Для налагодження: `npm run test:e2e -- student.spec.js` або `npm --prefix apps/web exec -- playwright test --headed`.
+- **`npm run smoke`** — димова перевірка основних сценаріїв API для трьох ролей; потребує запущених API й локальної БД і прибирає тестові дані.
+
+CI (`.github/workflows/ci.yml`) виконує чотири jobs: `web` (lint, build, unit-тести з покриттям), `api` (інтеграційні тести на PostgreSQL 17 service), `e2e` (Playwright на PostgreSQL 17 service) та `audit` (`npm audit --audit-level=high` для API і web). Захист гілки `main` (required status checks для всіх jobs, заборона прямого push/merge з червоними перевірками) налаштовується власником у GitHub → Settings → Branches.
 
 ## Розгортання
 

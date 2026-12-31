@@ -11,6 +11,9 @@ const { parseId, findCourse, isEnrolled } = require('../utils/access');
 const { getStudentProgress } = require('../utils/progress');
 const { APP_TIME_ZONE, getDateInTimeZone } = require('../utils/dates');
 const { createNotification, notifyMany, sendNotificationEmail } = require('../utils/notify');
+const { RICH_TEXT_MAX_LENGTH, sanitizeRichText } = require('../utils/sanitize');
+
+const TITLE_MAX_LENGTH = 255;
 
 const CERTIFICATE_FONT_REGULAR = path.join(__dirname, '..', 'assets', 'fonts', 'Roboto-Regular.ttf');
 const CERTIFICATE_FONT_BOLD = path.join(__dirname, '..', 'assets', 'fonts', 'Roboto-Bold.ttf');
@@ -79,13 +82,19 @@ const createCourse = asyncHandler(async (req, res) => {
     if (typeof title !== 'string' || !title.trim()) {
         return res.status(400).json({ error: 'Назва курсу є обовʼязковою' });
     }
+    if (title.trim().length > TITLE_MAX_LENGTH) {
+        return res.status(400).json({ error: 'Назва курсу занадто довга' });
+    }
     if (description !== undefined && description !== null && typeof description !== 'string') {
         return res.status(400).json({ error: 'Некоректний опис курсу' });
+    }
+    if (typeof description === 'string' && description.length > RICH_TEXT_MAX_LENGTH) {
+        return res.status(400).json({ error: 'Опис курсу занадто довгий' });
     }
 
     const newCourse = await db.query(
         'INSERT INTO courses (title, description, teacher_id) VALUES ($1, $2, $3) RETURNING *',
-        [title.trim(), description ?? '', req.user.id]
+        [title.trim(), sanitizeRichText(description ?? ''), req.user.id]
     );
 
     res.status(201).json({
@@ -115,6 +124,9 @@ const updateCourse = asyncHandler(async (req, res) => {
         if (typeof body.title !== 'string' || !body.title.trim()) {
             return res.status(400).json({ error: 'Назва курсу є обовʼязковою' });
         }
+        if (body.title.trim().length > TITLE_MAX_LENGTH) {
+            return res.status(400).json({ error: 'Назва курсу занадто довга' });
+        }
         nextTitle = body.title.trim();
     }
 
@@ -123,7 +135,12 @@ const updateCourse = asyncHandler(async (req, res) => {
         if (body.description !== null && typeof body.description !== 'string') {
             return res.status(400).json({ error: 'Некоректний опис курсу' });
         }
-        nextDescription = body.description ?? '';
+        if (typeof body.description === 'string' && body.description.length > RICH_TEXT_MAX_LENGTH) {
+            return res.status(400).json({ error: 'Опис курсу занадто довгий' });
+        }
+        nextDescription = body.description === null || body.description === undefined
+            ? ''
+            : sanitizeRichText(body.description);
     }
 
     const updated = await db.query(
@@ -203,8 +220,14 @@ const createAssignment = asyncHandler(async (req, res) => {
     if (typeof title !== 'string' || !title.trim()) {
         return failValidation('Назва завдання є обовʼязковою');
     }
+    if (title.trim().length > TITLE_MAX_LENGTH) {
+        return failValidation('Назва завдання занадто довга');
+    }
     if (description !== undefined && description !== null && typeof description !== 'string') {
         return failValidation('Некоректний опис завдання');
+    }
+    if (typeof description === 'string' && description.length > RICH_TEXT_MAX_LENGTH) {
+        return failValidation('Опис завдання занадто довгий');
     }
 
     let dueDate = null;
@@ -228,7 +251,7 @@ const createAssignment = asyncHandler(async (req, res) => {
     try {
         newAssignment = await db.query(
             'INSERT INTO assignments (course_id, title, description, due_date, file_url) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-            [courseId, title.trim(), description ?? '', dueDate, fileUrl]
+            [courseId, title.trim(), sanitizeRichText(description ?? ''), dueDate, fileUrl]
         );
     } catch (error) {
         if (fileUrl) await deleteStoredFile(fileUrl);
